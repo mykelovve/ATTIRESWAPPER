@@ -32,7 +32,7 @@ def diagnostics():
     return list(_diagnostics)
 
 
-def _fallback_picture(path, alpha=False):
+def _fallback_picture(path, alpha=False, hair_mask=False):
     import numpy as np
     from gmf_legacy23_normals import _tool_path, rgba_layout
     from gmf_local_textures import prepare_local_dds
@@ -76,6 +76,8 @@ def _fallback_picture(path, alpha=False):
     pixels = np.frombuffer(decoded, np.uint8, count=width * height * 4, offset=148).reshape(height, width, 4)
     step = max(1, (max(width, height) + MAX_PREVIEW_SIDE - 1) // MAX_PREVIEW_SIDE)
     pixels = pixels[::step, ::step].copy()
+    if hair_mask:
+        _route_hair_mask(pixels, np)
     if not alpha:
         pixels[:, :, 3] = 255
     height, width = pixels.shape[:2]
@@ -215,6 +217,30 @@ def _install_material_relative_pictures(preview):
     preview.material_pictures = pictures
 
 
+def _route_hair_mask(pixels, np):
+    """Put a hair map's strand coverage where the viewer reads it (green).
+
+    The viewer draws hair with transparency from the green channel and drops
+    anything under 40%. Many 2K26 hair maps (``*_rai``) store the strands in
+    red or blue instead, so the hair looked missing. Keep green when it looks
+    like a strand mask; otherwise use the channel that does. Preview only: game
+    files are never changed.
+    """
+    best, best_score = None, -1.0
+    for channel in (1, 0, 2):  # green first: stock maps already use it
+        values = pixels[:, :, channel]
+        coverage = float((values > 102).mean())
+        if not .15 <= coverage <= .9:
+            continue
+        contrast = float(((values < 26) | (values > 229)).mean())
+        score = contrast + (.25 if channel == 1 else 0.0)
+        if score > best_score:
+            best, best_score = channel, score
+    if best is not None and best != 1:
+        pixels[:, :, 1] = pixels[:, :, best]
+    _diagnostics.append({"status": "hair_mask", "channel": "RGB"[best] if best is not None else None})
+
+
 def install(renderer=None):
     """Install before renderer() or build(); safe to call repeatedly."""
     if renderer is None:
@@ -226,6 +252,12 @@ def install(renderer=None):
         return renderer
 
     def decode_picture(path, alpha=False):
+        if Path(str(path)).stem.casefold().endswith("_rai"):
+            # Hair maps: route the real strand channel into green for the viewer.
+            try:
+                return _fallback_picture(path, alpha, hair_mask=True)
+            except (OSError, ValueError, struct.error, subprocess.TimeoutExpired, ImportError):
+                pass
         try:
             picture = original(path, alpha)
         except (OSError, ValueError, subprocess.TimeoutExpired):
