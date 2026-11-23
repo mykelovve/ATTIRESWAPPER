@@ -207,6 +207,16 @@ def _donor_body_counts(job):
     job['_donor_base_model_identity'] = {'sha256': sha256(model_path), 'path': str(model_path)}
     donor_base = _import_model(model_path, 'donor_base_model')
     counts = _body_counts(donor_base['meshes'])
+    from mathutils.bvhtree import BVHTree
+    verts, tris = [], []
+    for obj in donor_base['meshes']:
+        if clean_mesh(obj.data.name).casefold() not in ('m_body', 'm_head'):
+            continue
+        offset = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        obj.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in obj.data.loop_triangles)
+    job['_donor_body_tree'] = BVHTree.FromPolygons(verts, tris, all_triangles=True) if tris else None
     for obj in donor_base['objects']:
         bpy.data.objects.remove(obj, do_unlink=True)
     for mesh in list(bpy.data.meshes):
@@ -397,8 +407,12 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
             diagnostics['skipped_objects'].append({'mesh': name, 'reason': 'interior_accessory'})
             continue
         eligible, skipped = [], {}
+        hidden_by_design = _DONOR_HIDDEN.get(obj.name, set())
         obj.data.calc_loop_triangles()
         for triangle in obj.data.loop_triangles:
+            if hidden_by_design and any(v in hidden_by_design for v in triangle.vertices):
+                skipped['hidden_inside_donor_body'] = skipped.get('hidden_inside_donor_body', 0) + 1
+                continue
             index = obj.data.polygons[triangle.polygon_index].material_index
             material = obj.data.materials[index] if index < len(obj.data.materials) else None
             key = material.as_pointer() if material is not None else None
@@ -867,6 +881,159 @@ class _Tee(io.TextIOBase):
         self.stream.flush()
 
 
+_DONOR_HIDDEN = {}
+
+
+def _mark_donor_hidden(job, clothing, report, depth=.3):
+    """Record garment vertices that sit inside the DONOR's own body.
+
+    Mod authors often tuck panels inside the body on purpose (e.g. the back
+    of a racerback singlet), relying on the skin to hide them. Those parts must
+    stay hidden on the new body too: they are never pushed out, and they never
+    count as fabric that covers skin, so the skin over them is not masked.
+    """
+    _DONOR_HIDDEN.clear()
+    tree = job.get('_donor_body_tree')
+    summary = {}
+    if tree is None:
+        report['donor_hidden_parts'] = {'available': False}
+        return
+    for obj in clothing:
+        hidden = set()
+        for vertex in obj.data.vertices:
+            point = obj.matrix_world @ vertex.co
+            location, normal, _, _ = tree.find_nearest(point)
+            if location is not None and normal is not None and (point - location).dot(normal.normalized()) < -depth:
+                hidden.add(vertex.index)
+        _DONOR_HIDDEN[obj.name] = hidden
+        summary[clean_mesh(obj.data.name)] = len(hidden)
+    report['donor_hidden_parts'] = {'available': True, 'vertices_hidden_by_donor_body': summary}
+
+
+def _conform_tight_garments(body_parts, bundle, report, warnings, *, inside=25.0, float_gap=2.0,
+                            clearance=.3, passes=4, iterations=80, deep=.05, deep_count=800):
+    """Push deeply buried donor garments out to the base body, keeping their shape.
+
+    Only garments with at least ``deep_count`` vertices more than ``deep`` cm
+    under the skin are moved (e.g. a donor singlet on a bigger base body):
+    masks cannot hide skin over fabric buried that deep without opening holes.
+    Smaller pieces (tapes, pads, shoes) are left exactly as before.
+
+    Donor gear is shaped for the donor's body: on a bigger base it sits inside
+    (skin shows through), on a thinner base it floats (an oversized kneepad).
+    Only two kinds of vertex get a target: vertices under the skin (pushed to
+    ``clearance`` above it) and inner-surface vertices that float more than
+    ``float_gap`` cm off the skin (pulled to ``float_gap``). Every other vertex
+    follows through a smooth (harmonic) displacement field over the garment's
+    edges, so thickness, layers, seams and outer shape are kept. Tight gear
+    only; loose garments, physics cages, hair and interior items are left
+    alone. Shape keys receive the same offsets.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    verts, tris = [], []
+    for obj in body_parts:
+        offset = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        obj.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in obj.data.loop_triangles)
+    body = BVHTree.FromPolygons(verts, tris, all_triangles=True)
+
+    def measure(obj):
+        world = obj.matrix_world
+        normal_matrix = world.to_3x3().inverted().transposed()
+        rows = []
+        for vertex in obj.data.vertices:
+            point = world @ vertex.co
+            location, normal, _, _ = body.find_nearest(point)
+            if location is None:
+                rows.append(None)
+                continue
+            normal = normal.normalized()
+            rows.append((point, location, normal, (point - location).dot(normal),
+                         (normal_matrix @ vertex.normal).normalized()))
+        return rows
+
+    results = []
+    for obj in bundle['clothing']:
+        name = clean_mesh(obj.data.name)
+        folded = name.casefold()
+        if folded.startswith('s_') or 'mouthguard' in folded or 'mouth_guard' in folded or not obj.data.polygons:
+            continue
+        rows = measure(obj)
+        gaps = sorted(abs(r[3]) for r in rows if r is not None)
+        if not gaps:
+            continue
+        median = gaps[len(gaps) // 2]
+        in_band = sum(1 for r in rows if r is not None and -inside <= r[3] <= 8.0) / len(rows)
+        if median > 5.0 or in_band < .9:
+            results.append({'mesh': name, 'status': 'loose_left_alone', 'median_gap_cm': round(median, 2)})
+            continue
+        hidden_by_design = _DONOR_HIDDEN.get(obj.name, set())
+        buried = sum(1 for i, r in enumerate(rows) if r is not None and r[3] < -deep and i not in hidden_by_design)
+        if buried < deep_count:
+            results.append({'mesh': name, 'status': 'not_buried_left_alone', 'deeply_buried_vertices': buried})
+            continue
+        neighbors = [[] for _ in rows]
+        for edge in obj.data.edges:
+            a, b = edge.vertices
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+        keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+        under_before = sum(1 for r in rows if r is not None and r[3] < -.05)
+        floating_before = sum(1 for r in rows if r is not None and r[3] > float_gap and r[4].dot(r[2]) < -.3)
+        moved, largest, used = set(), 0.0, 0
+        for used in range(1, passes + 1):
+            targets = {}
+            for i, row in enumerate(rows):
+                if row is None:
+                    continue
+                point, location, normal, signed, vnormal = row
+                if i in hidden_by_design:
+                    targets[i] = Vector()  # tucked inside the donor's body by design
+                elif -inside <= signed < -.05:
+                    targets[i] = location + normal * clearance - point
+                elif signed > 1.0:
+                    # Already clear of the skin: pinned, so edges, hems and
+                    # straps keep their place and only buried areas move.
+                    targets[i] = Vector()
+            if not targets:
+                break
+            field = [targets.get(i, Vector()) for i in range(len(rows))]
+            for _ in range(iterations):
+                field = [targets[i] if i in targets else
+                         (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                         for i in range(len(rows))]
+            inverse = obj.matrix_world.inverted().to_3x3()
+            step = 0.0
+            for i, vertex in enumerate(obj.data.vertices):
+                if field[i].length < 1e-5:
+                    continue
+                delta = inverse @ field[i]
+                vertex.co = vertex.co + delta
+                for key in keys:
+                    key.data[i].co = key.data[i].co + delta
+                moved.add(i)
+                step = max(step, field[i].length)
+            obj.data.update()
+            largest = max(largest, step)
+            rows = measure(obj)
+            if step < .05:
+                break
+        under_after = sum(1 for r in rows if r is not None and r[3] < -.05)
+        floating_after = sum(1 for r in rows if r is not None and r[3] > float_gap + .2 and r[4].dot(r[2]) < -.3)
+        results.append({'mesh': name, 'status': 'conformed' if moved else 'already_fits',
+                        'median_gap_cm': round(median, 2), 'moved_vertices': len(moved),
+                        'largest_move_cm': round(largest, 2), 'passes': used,
+                        'under_skin_before': under_before, 'under_skin_after': under_after,
+                        'floating_before': floating_before, 'floating_after': floating_after})
+    report['conform'] = results
+    conformed = [r['mesh'] for r in results if r['status'] == 'conformed']
+    if conformed:
+        warnings.append('Pushed deeply buried donor gear out to the base body (shape kept): %s. Check it in the viewer and in game.'
+                        % ', '.join(conformed))
+
+
 def _fit(body_parts, bundle, enabled, report, warnings):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
@@ -1098,6 +1265,9 @@ def run(config):
         heads = [o for o in base['meshes'] if clean_mesh(o.data.name).casefold() == 'm_head']
         if len(heads) != 1:
             raise ValueError('Expected exactly one base M_Head for the combined garment collider')
+        _mark_donor_hidden(job, bundle['clothing'], report)
+        if job['fit_clothing']:
+            _conform_tight_garments([bodies[0], heads[0]], bundle, report, warnings)
         _fit([bodies[0], heads[0]], bundle, job['fit_clothing'], report, warnings)
         attachments, report['attachments'] = _copy_attachments(donor['collection'], bundle)
         skipped = report['attachments']['skipped_missing_bones']
