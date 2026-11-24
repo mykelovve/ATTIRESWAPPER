@@ -896,6 +896,7 @@ def _mark_donor_hidden(job, clothing, report, depth=2.0):
     """
     _DONOR_HIDDEN.clear()
     tree = job.get('_donor_body_tree')
+    _DONOR_TREE['tree'] = tree
     summary = {}
     if tree is None:
         report['donor_hidden_parts'] = {'available': False}
@@ -1093,6 +1094,118 @@ def _settle_flare(body_parts, obj, before, slack=.6):
     return settled
 
 
+_DONOR_TREE = {}
+
+
+def _mold_from_donor(body_parts, obj, before, *, near=(-2.0, 3.0), floor=.12, smooth=6, iterations=60):
+    """Mold the donor's piece onto the new body, keeping its fit.
+
+    Each vertex within ``near`` cm of the donor's skin keeps the spot it
+    covers and its distance off the skin: it is placed at the matching spot
+    of the new body, the same distance out (at least ``floor`` cm). Points
+    farther away (loose fabric) or tucked deep inside follow their
+    neighbours through a smooth field, so the piece keeps its shape. The
+    offsets are smoothed over the mesh so edges stay straight. Shape keys
+    receive the same offsets.
+    """
+    from mathutils import Vector
+    donor = _DONOR_TREE.get('tree')
+    if donor is None:
+        return {'applied': False, 'reason': 'donor body unavailable'}
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    for i, vertex in enumerate(obj.data.vertices):
+        if before[i] is None:
+            continue
+        delta = before[i][2] - vertex.co
+        if delta.length > 1e-7:
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+    obj.data.update()
+    _skin_gaps(body_parts, obj)  # builds the new-body tree
+    body = _SKIN_TREE['tree']
+    world = obj.matrix_world
+    targets = {}
+    for i, vertex in enumerate(obj.data.vertices):
+        point = world @ vertex.co
+        location, normal, _, _ = donor.find_nearest(point)
+        if location is None or normal is None:
+            continue
+        normal = normal.normalized()
+        gap = (point - location).dot(normal)
+        if not near[0] <= gap <= near[1]:
+            continue
+        spot, spot_normal, _, _ = body.find_nearest(location)
+        if spot is None or spot_normal is None:
+            continue
+        # Keep the tangential offset too, so seams and wraps keep their place.
+        tangent = (point - location) - normal * gap
+        targets[i] = spot + tangent + spot_normal.normalized() * max(gap, floor) - point
+    if not targets:
+        return {'applied': False, 'reason': 'nothing near the donor body'}
+    neighbors = [[] for _ in obj.data.vertices]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    count = len(obj.data.vertices)
+    # Smooth the molded offsets a little (removes zigzag between nearby
+    # points that map to different spots), then fill the rest harmonically.
+    field = [targets.get(i, Vector()) for i in range(count)]
+    for _ in range(smooth):
+        field = [(field[i] + sum((field[j] for j in neighbors[i] if j in targets), Vector()))
+                 / (1 + sum(1 for j in neighbors[i] if j in targets)) if i in targets else field[i]
+                 for i in range(count)]
+    fixed = {i: field[i] for i in targets}
+    for _ in range(iterations):
+        field = [fixed[i] if i in fixed else
+                 (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                 for i in range(count)]
+    inverse = world.inverted().to_3x3()
+    largest = 0.0
+    for i, vertex in enumerate(obj.data.vertices):
+        if field[i].length < 1e-6:
+            continue
+        delta = inverse @ field[i]
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        largest = max(largest, field[i].length)
+    obj.data.update()
+    rows = _skin_gaps(body_parts, obj)
+    # Bigger knuckles or muscles can still poke through: lift those points
+    # just above the skin; points already clear stay, the rest follow.
+    for _ in range(4):
+        push = {}
+        for i, row in enumerate(rows):
+            if row is None or (before[i] is not None and before[i][0] < near[0]):
+                continue
+            if row[0] < floor - .04:
+                push[i] = row[1] * (floor - row[0])
+            elif row[0] > floor + .3:
+                push[i] = Vector()
+        if not any(v.length > 1e-5 for v in push.values()):
+            break
+        field = [push.get(i, Vector()) for i in range(count)]
+        for _ in range(iterations):
+            field = [push[i] if i in push else
+                     (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                     for i in range(count)]
+        for i, vertex in enumerate(obj.data.vertices):
+            if field[i].length < 1e-6:
+                continue
+            delta = inverse @ field[i]
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+        obj.data.update()
+        rows = _skin_gaps(body_parts, obj)
+    final = [r[0] for r in rows if r is not None]
+    return {'applied': True, 'molded_vertices': len(targets), 'largest_move_cm': round(largest, 2),
+            'under_skin_after': sum(1 for g in final if g < -.05),
+            'max_gap_cm': round(max(final), 2) if final else None}
+
+
 def _smooth_refit(body_parts, obj, before, clearance, *, pin=1.0, passes=4, iterations=60):
     """Refit a small garment with one smooth displacement field.
 
@@ -1191,8 +1304,10 @@ def _fit(body_parts, bundle, enabled, report, warnings):
                 item['flare_settled_vertices'] = settled
                 if settled:
                     # The per-point fit crumpled this piece (a hand tape over
-                    # bigger knuckles): redo it as one smooth move instead.
-                    item['smooth_refit'] = _smooth_refit(body_parts, obj, before, options['clearance'])
+                    # bigger knuckles): mold the donor piece onto the new body.
+                    item['mold'] = _mold_from_donor(body_parts, obj, before)
+                    if not item['mold'].get('applied'):
+                        item['smooth_refit'] = _smooth_refit(body_parts, obj, before, options['clearance'])
             if detail['interior_item']:
                 # Mouthguards and linings sit inside the body by design.
                 status = 'interior_item_unchanged'
