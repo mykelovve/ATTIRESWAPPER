@@ -1405,7 +1405,8 @@ def _keep_layers(clothing, before, *, contact=2.0, iterations=80, share=.85, min
     return results
 
 
-def _cover_kept_pieces(clothing, kept, *, contact=2.0, clearance=.25, iterations=80, max_push=3.0):
+def _cover_kept_pieces(clothing, kept, *, contact=2.0, clearance=.15, iterations=200, max_push=3.0, rings=12,
+                       smooth=20):
     """Lift donor fabric that the kept base hand tape pokes through.
 
     The base tape replaces the donor's thinner tape, so a jacket cuff that
@@ -1446,8 +1447,13 @@ def _cover_kept_pieces(clothing, kept, *, contact=2.0, clearance=.25, iterations
             a, b = edge.vertices
             neighbors[a].append(b)
             neighbors[b].append(a)
+        # Even out the lift around the cuff (no lumps), then spread it up the
+        # sleeve over ``rings`` rows so the cuff widens smoothly.
+        for _ in range(smooth):
+            push = {i: (v + sum((push[j] for j in neighbors[i] if j in push), Vector()))
+                    / (1 + sum(1 for j in neighbors[i] if j in push)) for i, v in push.items()}
         reach = set(push)
-        for _ in range(6):
+        for _ in range(rings):
             reach |= {j for i in list(reach) for j in neighbors[i]}
         fixed = dict(push)
         for i in range(len(neighbors)):
