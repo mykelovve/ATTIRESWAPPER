@@ -884,11 +884,13 @@ class _Tee(io.TextIOBase):
 _DONOR_HIDDEN = {}
 
 
-def _mark_donor_hidden(job, clothing, report, depth=.3):
+def _mark_donor_hidden(job, clothing, report, depth=2.0):
     """Record garment vertices that sit inside the DONOR's own body.
 
-    Mod authors often tuck panels inside the body on purpose (e.g. the back
-    of a racerback singlet), relying on the skin to hide them. Those parts must
+    Mod authors often tuck panels deep inside the body on purpose (e.g. the
+    back of a racerback singlet), relying on the skin to hide them. Only
+    vertices more than ``depth`` cm deep count: snug edges of tapes and
+    bands sit just under the skin and must still cover it (MJF wrist tapes). Those parts must
     stay hidden on the new body too: they are never pushed out, and they never
     count as fabric that covers skin, so the skin over them is not masked.
     """
