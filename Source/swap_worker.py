@@ -1405,6 +1405,71 @@ def _keep_layers(clothing, before, *, contact=2.0, iterations=80, share=.85, min
     return results
 
 
+def _smooth_moves(clothing, before, kept, *, iterations=12, spike=.15, near=8.0):
+    """Smooth out single points the fitting steps pushed out on their own.
+
+    Only around the kept base hand tape (``near`` cm): the jacket cuffs.
+
+    Works on how far each vertex moved from its donor position, not on the
+    shape itself, so every donor detail is kept. Only jackets/coats: they are
+    entrance-only, large, and the skin under them is masked. A vertex whose
+    move differs from its neighbours' average by more than ``spike`` cm is
+    pulled toward it, ``iterations`` times, so nothing sticks up.
+    """
+    from mathutils import Vector
+    results = []
+    for obj in clothing:
+        name = clean_mesh(obj.data.name)
+        if not name.casefold().startswith('m_jacket') or obj.name not in before:
+            continue
+        world = obj.matrix_world
+        start = before[obj.name]
+        moved = [world @ v.co - start[i] for i, v in enumerate(obj.data.vertices)]
+        neighbors = [[] for _ in obj.data.vertices]
+        for edge in obj.data.edges:
+            a, b = edge.vertices
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+        if not kept:
+            continue
+        from mathutils.bvhtree import BVHTree
+        tv, tt = [], []
+        for piece in kept:
+            offset = len(tv)
+            tv.extend(piece.matrix_world @ v.co for v in piece.data.vertices)
+            piece.data.calc_loop_triangles()
+            tt.extend(tuple(offset + i for i in tri.vertices) for tri in piece.data.loop_triangles)
+        tape = BVHTree.FromPolygons(tv, tt, all_triangles=True)
+        region = {i for i, v in enumerate(obj.data.vertices) if tape.find_nearest(world @ v.co, near)[0] is not None}
+        changed = set()
+        for _ in range(iterations):
+            nxt = list(moved)
+            for i, ns in enumerate(neighbors):
+                if not ns or i not in region:
+                    continue
+                mean = sum((moved[j] for j in ns), Vector()) / len(ns)
+                if (moved[i] - mean).length > spike:
+                    nxt[i] = (moved[i] + mean) * .5
+                    changed.add(i)
+            moved = nxt
+        if not changed:
+            continue
+        keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+        inverse = world.inverted().to_3x3()
+        largest = 0.0
+        for i in changed:
+            vertex = obj.data.vertices[i]
+            target = start[i] + moved[i]
+            delta = inverse @ (target - world @ vertex.co)
+            largest = max(largest, (target - world @ vertex.co).length)
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+        obj.data.update()
+        results.append({'mesh': name, 'smoothed_vertices': len(changed), 'largest_change_cm': round(largest, 2)})
+    return results
+
+
 def _cover_kept_pieces(clothing, kept, *, contact=2.0, clearance=.15, iterations=200, max_push=3.0, rings=12,
                        smooth=20):
     """Lift donor fabric that the kept base hand tape pokes through.
@@ -1749,6 +1814,7 @@ def run(config):
         if job['fit_clothing']:
             report['layering'] = _keep_layers(bundle['clothing'], layers_before)
             report['over_base_tape'] = _cover_kept_pieces(bundle['clothing'], bundle['hair'][len(hair):])
+            report['smoothed_moves'] = _smooth_moves(bundle['clothing'], layers_before, bundle['hair'][len(hair):])
         attachments, report['attachments'] = _copy_attachments(donor['collection'], bundle)
         skipped = report['attachments']['skipped_missing_bones']
         if skipped:
