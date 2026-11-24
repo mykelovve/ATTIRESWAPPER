@@ -1300,6 +1300,116 @@ def _smooth_refit(body_parts, obj, before, clearance, *, pin=1.0, passes=4, iter
             'max_gap_cm': round(max(final), 2) if final else None}
 
 
+def _layer_snapshot(clothing):
+    """World positions of every garment before fitting (donor layering)."""
+    return {obj.name: [obj.matrix_world @ v.co for v in obj.data.vertices]
+            for obj in clothing if not clean_mesh(obj.data.name).startswith('S_')}
+
+
+def _keep_layers(clothing, before, *, contact=2.0, iterations=80, share=.85, min_contact=30,
+                 floor=.1, max_pull=1.5, passes=3):
+    """Keep fabric that sat under another piece on the donor under it.
+
+    Fitting moves each garment out of the body on its own, so an inner layer
+    pushed out of a bigger neck (a jacket collar) can come out through the
+    outer layer (a scarf). The outer piece keeps its own fit; where the inner
+    piece now pokes out through it, the inner piece is tucked back under it
+    to its donor depth, and the rest of the inner piece follows smoothly.
+    Only clear layering counts: most of the outer piece's touching points
+    sat outside the inner piece on the donor; pairs that each look worn over
+    the other (kneepad and boot top) are left alone. Shape keys get the same
+    offsets.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    pieces = [o for o in clothing if o.name in before]
+    if len(pieces) < 2:
+        return []
+    trees, tris = {}, {}
+    for o in pieces:
+        o.data.calc_loop_triangles()
+        tris[o.name] = [tuple(t.vertices) for t in o.data.loop_triangles]
+        trees[o.name] = BVHTree.FromPolygons(before[o.name], tris[o.name], all_triangles=True)
+
+    def worn_over(outer, inner):
+        outside = inside = 0
+        for point in before[outer.name]:
+            loc, normal, _, _ = trees[inner.name].find_nearest(point, contact)
+            if loc is None or normal is None:
+                continue
+            if (point - loc).dot(normal.normalized()) > -.05:
+                outside += 1
+            else:
+                inside += 1
+        return outside >= min_contact and outside >= share * (outside + inside)
+
+    over = {(a.name, b.name): (a, b) for a in pieces for b in pieces if a is not b and worn_over(a, b)}
+    results = []
+    for (a_name, b_name), (outer, inner) in over.items():
+        if (b_name, a_name) in over:
+            continue  # each looks worn over the other: unclear, leave both
+        # Inner vertices tucked under the outer piece on the donor, and how deep.
+        tucked = []
+        for i, point in enumerate(before[b_name]):
+            loc, normal, _, _ = trees[a_name].find_nearest(point, contact)
+            if loc is None or normal is None:
+                continue
+            depth = -(point - loc).dot(normal.normalized())
+            if depth > -.05:
+                tucked.append((i, max(depth, floor)))
+        if not tucked:
+            continue
+        neighbors = [[] for _ in inner.data.vertices]
+        for edge in inner.data.edges:
+            x, y = edge.vertices
+            neighbors[x].append(y)
+            neighbors[y].append(x)
+        keys = inner.data.shape_keys.key_blocks if inner.data.shape_keys else ()
+        inverse = inner.matrix_world.inverted().to_3x3()
+        outer_now = BVHTree.FromPolygons([outer.matrix_world @ v.co for v in outer.data.vertices],
+                                         tris[a_name], all_triangles=True)
+        largest, pulled = 0.0, 0
+        for _ in range(passes):
+            pull = {}
+            for i, depth in tucked:
+                point = inner.matrix_world @ inner.data.vertices[i].co
+                loc, normal, _, _ = outer_now.find_nearest(point, contact + 1)
+                if loc is None or normal is None:
+                    continue
+                normal = normal.normalized()
+                now = -(point - loc).dot(normal)
+                if now < depth - .05:
+                    pull[i] = -normal * min(depth - now, max_pull)
+            if not pull:
+                break
+            pulled = max(pulled, len(pull))
+            reach = set(pull)
+            for _ in range(6):
+                reach |= {j for i in list(reach) for j in neighbors[i]}
+            fixed = dict(pull)
+            for i in range(len(neighbors)):
+                if i not in reach:
+                    fixed[i] = Vector()
+            field = [fixed.get(i, Vector()) for i in range(len(neighbors))]
+            for _ in range(iterations):
+                field = [fixed[i] if i in fixed else
+                         (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                         for i in range(len(field))]
+            for i, vertex in enumerate(inner.data.vertices):
+                if field[i].length < 1e-6:
+                    continue
+                delta = inverse @ field[i]
+                vertex.co = vertex.co + delta
+                for key in keys:
+                    key.data[i].co = key.data[i].co + delta
+                largest = max(largest, field[i].length)
+            inner.data.update()
+        if pulled:
+            results.append({'mesh': clean_mesh(inner.data.name), 'tucked_under': clean_mesh(outer.data.name),
+                            'tucked_vertices': pulled, 'largest_move_cm': round(largest, 2)})
+    return results
+
+
 def _fit(body_parts, bundle, enabled, report, warnings):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
@@ -1560,9 +1670,12 @@ def run(config):
         if len(heads) != 1:
             raise ValueError('Expected exactly one base M_Head for the combined garment collider')
         _mark_donor_hidden(job, bundle['clothing'], report)
+        layers_before = _layer_snapshot(bundle['clothing'])
         if job['fit_clothing']:
             _conform_tight_garments([bodies[0], heads[0]], bundle, report, warnings)
         _fit([bodies[0], heads[0]], bundle, job['fit_clothing'], report, warnings)
+        if job['fit_clothing']:
+            report['layering'] = _keep_layers(bundle['clothing'], layers_before)
         attachments, report['attachments'] = _copy_attachments(donor['collection'], bundle)
         skipped = report['attachments']['skipped_missing_bones']
         if skipped:
