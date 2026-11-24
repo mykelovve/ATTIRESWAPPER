@@ -1440,9 +1440,10 @@ def _fit(body_parts, bundle, enabled, report, warnings):
             if not name.casefold().startswith(('m_jacket', 'm_tights')):
                 settled = _settle_flare(body_parts, obj, before)
                 item['flare_settled_vertices'] = settled
-                if settled:
+                if settled >= .02 * len(obj.data.vertices):
                     # The per-point fit crumpled this piece (a hand tape over
                     # bigger knuckles): mold the donor piece onto the new body.
+                    # A few flared points (an elbow pad edge) only get pulled back.
                     item['mold'] = _mold_from_donor(body_parts, obj, before)
                     if not item['mold'].get('applied'):
                         item['smooth_refit'] = _smooth_refit(body_parts, obj, before, options['clearance'])
