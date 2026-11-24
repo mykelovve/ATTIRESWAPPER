@@ -154,6 +154,34 @@ def _import_model(path, source):
     return {'objects': objects, 'meshes': meshes, 'rig': rigs[0], 'collection': collection}
 
 
+_FINGER_BONE = re.compile(r'^J_(?:Index|Middle|Ring|Pinky|Thumb)F\d', re.I)
+
+
+def _hand_tape_sides(obj):
+    """Hands ('L'/'R') a hand-tape mesh wraps, or an empty set if it is not one.
+
+    Hand tape follows the wrist and the finger roots. Forearm wristbands
+    (mostly elbow-twist bones) and rings (fingers only) do not count.
+    """
+    totals = {}
+    for vertex in obj.data.vertices:
+        for group in vertex.groups:
+            name = obj.vertex_groups[group.group].name
+            totals[name] = totals.get(name, 0.0) + group.weight
+    total = sum(totals.values())
+    if not total:
+        return set()
+    wrist = sum(w for n, w in totals.items() if n.casefold().startswith('j_wrist')) / total
+    fingers = sum(w for n, w in totals.items() if _FINGER_BONE.match(n)) / total
+    if wrist < .08 or wrist + fingers < .25:
+        return set()
+    sides = set()
+    for name, weight in totals.items():
+        if weight / total > .02 and (name.casefold().startswith('j_wrist') or _FINGER_BONE.match(name)):
+            sides.add(name[-1].upper())
+    return sides & {'L', 'R'}
+
+
 def _classify_mesh(obj):
     """Hair shader covers scalp/beard; mixed material meshes need manual work."""
     name = clean_mesh(obj.data.name)
@@ -1486,6 +1514,24 @@ def run(config):
             raise ValueError('No base hair/scalp/beard was confidently identified; choose a supported base attire')
         if not clothing:
             raise ValueError('No donor clothing was identified')
+        # Hand tape: the base model's own tape is made for these hands, so it
+        # replaces the donor's when both wrap the same hands (owner's choice).
+        base_tapes = [o for o in original_attire['meshes'] if base_classes[o] == 'clothing' and _hand_tape_sides(o)]
+        donor_tapes = [o for o in clothing if _hand_tape_sides(o)]
+        base_sides = set().union(*(_hand_tape_sides(o) for o in base_tapes)) if base_tapes else set()
+        donor_sides = set().union(*(_hand_tape_sides(o) for o in donor_tapes)) if donor_tapes else set()
+        tape_mats = {m.name.split(':')[0].split('.')[0].casefold() for o in base_tapes for m in o.data.materials if m}
+        other_mats = {m.name.split(':')[0].split('.')[0].casefold()
+                      for o in clothing + hair if o not in donor_tapes for m in o.data.materials if m}
+        if base_tapes and donor_tapes and base_sides == donor_sides and not (tape_mats & other_mats):
+            clothing = [o for o in clothing if o not in donor_tapes]
+            report['hand_tape'] = {'source': 'base', 'base': [clean_mesh(o.data.name) for o in base_tapes],
+                                   'replaced_donor': [clean_mesh(o.data.name) for o in donor_tapes],
+                                   'hands': sorted(base_sides)}
+        else:
+            base_tapes = []
+            report['hand_tape'] = {'source': 'donor', 'donor': [clean_mesh(o.data.name) for o in donor_tapes],
+                                   'base_sides': sorted(base_sides), 'donor_sides': sorted(donor_sides)}
         # Some characters (short or painted-on hair) have no J_Hair bones. The
         # export rig is a copy of the base attire rig, so nothing needs grafting.
         report['base_rig_has_hair_bones'] = 'J_Hair' in original_attire['rig'].data.bones
@@ -1494,12 +1540,12 @@ def run(config):
                                'excluded_donor_hair': [o.data.name for o in donor['meshes']
                                                        if donor_classes[o] == 'hair']}
         progress(.43, 'Combining clothing with the base rig')
-        bundle = mh.make_export_bundle(original_attire['rig'], original_attire['rig'], hair, clothing,
+        bundle = mh.make_export_bundle(original_attire['rig'], original_attire['rig'], hair + base_tapes, clothing,
                                        str(job['donor_attire']), name='ATTIRE_SWAP_EXPORT',
                                        donor_collection=donor['collection'])
         report['initial_export_validation'] = mh.validate_export_bundle(bundle)
         report['hair_geometry'] = []
-        for source, target in zip(hair, bundle['hair']):
+        for source, target in zip(hair + base_tapes, bundle['hair']):
             delta = max(((source.matrix_world @ a.co) - (target.matrix_world @ b.co)).length
                         for a, b in zip(source.data.vertices, target.data.vertices))
             report['hair_geometry'].append({'mesh': clean_mesh(source.data.name),
@@ -1543,6 +1589,9 @@ def run(config):
             for group in list(obj.vertex_groups):
                 if group.name.startswith('HPL_'):
                     obj.vertex_groups.remove(group)
+        # The base hand tape was made for this hand and leaves the knuckles
+        # open: it never hides skin (hiding it opened holes at the knuckles).
+        kept_tapes = bundle['hair'][len(hair):]
         report['body_hide_masks'] = _body_hide_masks(job, base, bundle['clothing'], donor_body_counts,
                                                      warnings, fit_report=report.get('fit'))
         character = stage / 'Characters' / job['base_character'].name
@@ -1646,7 +1695,8 @@ def run(config):
         progress(.90, 'Saving review project and verification report')
         for obj in bundle['meshes']:
             obj.hide_render = clean_mesh(obj.data.name).startswith('S_') or obj.mdl_properties.appearance_flag == 129
-            obj['swap_role'] = 'Preserved base hair' if obj in bundle['hair'] else 'Donor clothing'
+            obj['swap_role'] = ('Base hand tape' if obj in kept_tapes else
+                                'Preserved base hair' if obj in bundle['hair'] else 'Donor clothing')
         for image in bpy.data.images:
             if image.source == 'FILE':
                 try:
