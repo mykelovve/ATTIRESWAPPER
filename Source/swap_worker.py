@@ -1036,6 +1036,63 @@ def _conform_tight_garments(body_parts, bundle, report, warnings, *, inside=25.0
                         % ', '.join(conformed))
 
 
+def _skin_gaps(body_parts, obj):
+    """Per-vertex signed gap (cm) of ``obj`` above the body skin, plus local positions."""
+    from mathutils.bvhtree import BVHTree
+    key = tuple(o.name for o in body_parts)
+    if _SKIN_TREE.get('key') != key:
+        verts, tris = [], []
+        for part in body_parts:
+            offset = len(verts)
+            verts.extend(part.matrix_world @ v.co for v in part.data.vertices)
+            part.data.calc_loop_triangles()
+            tris.extend(tuple(offset + i for i in t.vertices) for t in part.data.loop_triangles)
+        _SKIN_TREE.update(key=key, tree=BVHTree.FromPolygons(verts, tris, all_triangles=True))
+    tree = _SKIN_TREE['tree']
+    rows = []
+    for vertex in obj.data.vertices:
+        point = obj.matrix_world @ vertex.co
+        location, normal, _, _ = tree.find_nearest(point)
+        if location is None or normal is None:
+            rows.append(None)
+            continue
+        normal = normal.normalized()
+        rows.append(((point - location).dot(normal), normal, vertex.co.copy()))
+    return rows
+
+
+_SKIN_TREE = {}
+
+
+def _settle_flare(body_parts, obj, before, slack=.6):
+    """Undo fit pushes that left fabric floating well off the skin.
+
+    Pushing a small garment (a hand tape) out of bigger knuckles can carry
+    its edge far past the skin, so it flares into a cup. A vertex the fit
+    moved may float at most ``slack`` cm further out than it sat on the
+    donor's body; any extra is pulled straight back toward the skin.
+    """
+    after = _skin_gaps(body_parts, obj)
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    inverse = obj.matrix_world.inverted().to_3x3()
+    settled = 0
+    for i, vertex in enumerate(obj.data.vertices):
+        old, new = before[i], after[i]
+        if old is None or new is None or (vertex.co - old[2]).length < .05:
+            continue
+        cap = max(old[0], 0.0) + slack
+        if new[0] <= cap:
+            continue
+        delta = inverse @ (-new[1] * (new[0] - cap))
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        settled += 1
+    if settled:
+        obj.data.update()
+    return settled
+
+
 def _fit(body_parts, bundle, enabled, report, warnings):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
@@ -1060,8 +1117,11 @@ def _fit(body_parts, bundle, enabled, report, warnings):
             else:
                 options = dict(clearance=.22, max_displacement=2,
                                surface_iterations=20, surface_clearance=.12)
+            before = _skin_gaps(body_parts, obj)
             item = fit_garments(body_parts, [obj], **options)
             detail = item['objects'][0]
+            if not name.casefold().startswith(('m_jacket', 'm_tights')):
+                item['flare_settled_vertices'] = _settle_flare(body_parts, obj, before)
             if detail['interior_item']:
                 # Mouthguards and linings sit inside the body by design.
                 status = 'interior_item_unchanged'
