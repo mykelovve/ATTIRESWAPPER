@@ -1093,6 +1093,72 @@ def _settle_flare(body_parts, obj, before, slack=.6):
     return settled
 
 
+def _smooth_refit(body_parts, obj, before, clearance, *, pin=1.0, passes=4, iterations=60):
+    """Refit a small garment with one smooth displacement field.
+
+    Starts again from the donor shape (``before``). Vertices under the skin
+    get a target ``clearance`` above it, vertices more than ``pin`` cm clear
+    stay put, and every other vertex follows a harmonic (averaged) field over
+    the mesh edges, so edges stay straight and the piece keeps its shape.
+    Shape keys receive the same offsets.
+    """
+    from mathutils import Vector
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    for i, vertex in enumerate(obj.data.vertices):
+        if before[i] is None:
+            continue
+        delta = before[i][2] - vertex.co
+        if delta.length > 1e-7:
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+    obj.data.update()
+    neighbors = [[] for _ in obj.data.vertices]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    inverse = obj.matrix_world.inverted().to_3x3()
+    largest, rows = 0.0, before
+    for _ in range(passes):
+        targets = {}
+        for i, row in enumerate(rows):
+            if row is None:
+                continue
+            gap, normal = row[0], row[1]
+            if before[i] is not None and before[i][0] < -2.0:
+                targets[i] = Vector()  # tucked deep inside on purpose
+            elif gap < clearance - .02:
+                targets[i] = normal * (clearance - gap)
+            elif gap > pin:
+                targets[i] = Vector()
+        if not any(t.length > 1e-5 for t in targets.values()):
+            break
+        field = [targets.get(i, Vector()) for i in range(len(rows))]
+        for _ in range(iterations):
+            field = [targets[i] if i in targets else
+                     (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                     for i in range(len(rows))]
+        step = 0.0
+        for i, vertex in enumerate(obj.data.vertices):
+            if field[i].length < 1e-5:
+                continue
+            delta = inverse @ field[i]
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+            step = max(step, field[i].length)
+        obj.data.update()
+        largest = max(largest, step)
+        rows = _skin_gaps(body_parts, obj)
+        if step < .03:
+            break
+    final = [r[0] for r in rows if r is not None]
+    return {'largest_move_cm': round(largest, 2),
+            'under_skin_after': sum(1 for g in final if g < 0),
+            'max_gap_cm': round(max(final), 2) if final else None}
+
+
 def _fit(body_parts, bundle, enabled, report, warnings):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
@@ -1121,7 +1187,12 @@ def _fit(body_parts, bundle, enabled, report, warnings):
             item = fit_garments(body_parts, [obj], **options)
             detail = item['objects'][0]
             if not name.casefold().startswith(('m_jacket', 'm_tights')):
-                item['flare_settled_vertices'] = _settle_flare(body_parts, obj, before)
+                settled = _settle_flare(body_parts, obj, before)
+                item['flare_settled_vertices'] = settled
+                if settled:
+                    # The per-point fit crumpled this piece (a hand tape over
+                    # bigger knuckles): redo it as one smooth move instead.
+                    item['smooth_refit'] = _smooth_refit(body_parts, obj, before, options['clearance'])
             if detail['interior_item']:
                 # Mouthguards and linings sit inside the body by design.
                 status = 'interior_item_unchanged'
