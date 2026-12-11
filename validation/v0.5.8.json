@@ -1,0 +1,26 @@
+{
+  "application": "Mykelovve Attire Swapper",
+  "version": "0.5.8",
+  "base_release": "v0.5.6 portable EXE from the GitHub release, SHA256-verified (the v0.5.7 pre-release is not the base)",
+  "changes": [
+    "Viewer: sparse hair, fringes and beards are drawn (thin strands kept when hair pictures are shrunk; red/blue strand channels supported).",
+    "Per-piece unfitted garments keep their smooth donor shape and ease out only where the base body comes through.",
+    "Donor clothing with no material of its own uses the base attire's same-named cloth material.",
+    "Donor clothing pictures in the donor BaseModel/Textures are shipped.",
+    "Fit fixes for singlets, small crumpled pieces, hand tapes, jacket collars and cuffs.",
+    "Masks work as in v0.5.6; the v0.5.7 pre-release mask pruning is not included."
+  ],
+  "environment": "Native Windows 11, Blender 4.4.3, Python 3.14",
+  "checks": {
+    "self_test": "success, version 0.5.8",
+    "build_integrity": "repackaged from the v0.5.6 EXE; attire_swapper_gui, swap_job, swap_worker and ui_texture_preview replaced; 1192 entries verified, no problems",
+    "hpl_tests": "28/28",
+    "gui_workflow_tests": "18 OK (1 skipped)",
+    "fit_test": "OK (0 failures)",
+    "viewer_hair": "bryandanielson_A0 142 attire: long hair and beard visible in the v0.5.8 preview (invisible in v0.5.6)"
+  },
+  "limitations": [
+    "Not tested in WWE 2K26 by Claude.",
+    "The EXE is not code-signed."
+  ]
+}
