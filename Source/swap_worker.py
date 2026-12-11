@@ -154,6 +154,34 @@ def _import_model(path, source):
     return {'objects': objects, 'meshes': meshes, 'rig': rigs[0], 'collection': collection}
 
 
+_FINGER_BONE = re.compile(r'^J_(?:Index|Middle|Ring|Pinky|Thumb)F\d', re.I)
+
+
+def _hand_tape_sides(obj):
+    """Hands ('L'/'R') a hand-tape mesh wraps, or an empty set if it is not one.
+
+    Hand tape follows the wrist and the finger roots. Forearm wristbands
+    (mostly elbow-twist bones) and rings (fingers only) do not count.
+    """
+    totals = {}
+    for vertex in obj.data.vertices:
+        for group in vertex.groups:
+            name = obj.vertex_groups[group.group].name
+            totals[name] = totals.get(name, 0.0) + group.weight
+    total = sum(totals.values())
+    if not total:
+        return set()
+    wrist = sum(w for n, w in totals.items() if n.casefold().startswith('j_wrist')) / total
+    fingers = sum(w for n, w in totals.items() if _FINGER_BONE.match(n)) / total
+    if wrist < .08 or wrist + fingers < .25:
+        return set()
+    sides = set()
+    for name, weight in totals.items():
+        if weight / total > .02 and (name.casefold().startswith('j_wrist') or _FINGER_BONE.match(name)):
+            sides.add(name[-1].upper())
+    return sides & {'L', 'R'}
+
+
 def _classify_mesh(obj):
     """Hair shader covers scalp/beard; mixed material meshes need manual work."""
     name = clean_mesh(obj.data.name)
@@ -207,6 +235,24 @@ def _donor_body_counts(job):
     job['_donor_base_model_identity'] = {'sha256': sha256(model_path), 'path': str(model_path)}
     donor_base = _import_model(model_path, 'donor_base_model')
     counts = _body_counts(donor_base['meshes'])
+    from mathutils.bvhtree import BVHTree
+    verts, tris, open_vertices = [], [], set()
+    for obj in donor_base['meshes']:
+        if clean_mesh(obj.data.name).casefold() not in ('m_body', 'm_head'):
+            continue
+        offset = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        obj.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in obj.data.loop_triangles)
+        edge_faces = {}
+        for polygon in obj.data.polygons:
+            for key in polygon.edge_keys:
+                edge_faces[key] = edge_faces.get(key, 0) + 1
+        open_vertices.update(offset + i for key, count in edge_faces.items() if count == 1 for i in key)
+    job['_donor_body_tree'] = BVHTree.FromPolygons(verts, tris, all_triangles=True) if tris else None
+    # Triangles on an open cut of the donor body (a commentary torso stub ends
+    # at the chest): near those, inside/outside cannot be told from the normal.
+    job['_donor_body_open_tris'] = {i for i, t in enumerate(tris) if any(v in open_vertices for v in t)}
     for obj in donor_base['objects']:
         bpy.data.objects.remove(obj, do_unlink=True)
     for mesh in list(bpy.data.meshes):
@@ -397,8 +443,12 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
             diagnostics['skipped_objects'].append({'mesh': name, 'reason': 'interior_accessory'})
             continue
         eligible, skipped = [], {}
+        hidden_by_design = _DONOR_HIDDEN.get(obj.name, set())
         obj.data.calc_loop_triangles()
         for triangle in obj.data.loop_triangles:
+            if hidden_by_design and any(v in hidden_by_design for v in triangle.vertices):
+                skipped['hidden_inside_donor_body'] = skipped.get('hidden_inside_donor_body', 0) + 1
+                continue
             index = obj.data.polygons[triangle.polygon_index].material_index
             material = obj.data.materials[index] if index < len(obj.data.materials) else None
             key = material.as_pointer() if material is not None else None
@@ -649,6 +699,80 @@ def _body_hide_masks(job, base, clothing, donor_counts, warnings, *, fit_report=
 
 
 
+def _rig_strands_to_chains(obj, armature, prefix, *, max_island=200, min_length=10.0, side=15.0,
+                           anchor=.15, blend=.2):
+    """Hang loose strands (tassels) of ``obj`` on the base rig's physics chains.
+
+    Each strand is a small separate piece of the mesh. It takes the nearest
+    chain on the same side (``prefix``_bNNN_00.._03, driven by the base .ycl):
+    the top ``anchor`` of the strand keeps its own weights, the rest moves
+    down the chain bones _01.._03, blending over ``blend`` of the length.
+    """
+    me = obj.data
+    world, arm_world = obj.matrix_world, armature.matrix_world
+    bones = armature.data.bones
+    chains = []
+    for bone in bones:
+        if bone.name.startswith(prefix) and bone.name.endswith('_00'):
+            stem = bone.name[:-3]
+            links = [bones.get('%s_%02d' % (stem, k)) for k in range(4)]
+            if all(links):
+                chains.append((stem, arm_world @ links[0].head_local, arm_world @ links[3].tail_local))
+    parent = list(range(len(me.vertices)))
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for edge in me.edges:
+        a, b = find(edge.vertices[0]), find(edge.vertices[1])
+        if a != b:
+            parent[a] = b
+    islands = {}
+    for v in me.vertices:
+        islands.setdefault(find(v.index), []).append(v.index)
+    groups = {}
+    def group(name):
+        if name not in groups:
+            groups[name] = obj.vertex_groups.get(name) or obj.vertex_groups.new(name=name)
+        return groups[name]
+    strands, used = 0, set()
+    for verts in islands.values():
+        points = [world @ me.vertices[i].co for i in verts]
+        top, bottom = max(points, key=lambda p: p.z), min(points, key=lambda p: p.z)
+        mean_x = sum(p.x for p in points) / len(points)
+        if len(verts) > max_island or top.z - bottom.z < min_length or abs(mean_x) < side:
+            continue
+        near = [c for c in chains if c[1].x * mean_x > 0]
+        if not near:
+            continue
+        stem = min(near, key=lambda c: (c[1] - top).length + (c[2] - bottom).length)[0]
+        used.add(stem)
+        strands += 1
+        for i, point in zip(verts, points):
+            t = (top.z - point.z) / (top.z - bottom.z)
+            keep = min(1.0, max(0.0, 1.0 - (t - anchor) / blend))
+            if keep >= 1.0:
+                continue
+            vertex = me.vertices[i]
+            own = sorted(((obj.vertex_groups[g.group].name, g.weight) for g in vertex.groups if g.weight > 0),
+                         key=lambda kv: -kv[1])[:2]
+            total = sum(w for _, w in own) or 1.0
+            for g in list(vertex.groups):
+                obj.vertex_groups[g.group].remove([i])
+            for name, weight in own:
+                if keep > 0:
+                    group(name).add([i], keep * weight / total, 'REPLACE')
+            s = min(2.0, max(0.0, (t - anchor) / (1.0 - anchor) * 2.0))
+            k = min(int(s), 1)
+            f = s - k
+            group('%s_%02d' % (stem, 1 + k)).add([i], (1 - keep) * (1 - f), 'ADD')
+            if f > 0:
+                group('%s_%02d' % (stem, 2 + k)).add([i], (1 - keep) * f, 'ADD')
+    return {'mesh': clean_mesh(me.name), 'chain_prefix': prefix, 'strands': strands, 'chains_used': len(used),
+            'chains_available': len(chains)}
+
+
 def _drop_undriven_clothing_cages(bundle, driven):
     """Keep v0.5.4's stray-cage repair scoped to donor clothing only."""
     import bpy
@@ -775,13 +899,21 @@ def _prepare_textures(job, target, materials):
     for role, model, character in (
             ('base_hair', job['base_attire'], job['base_character']),
             ('donor_clothing', job['donor_attire'], job['donor_character'])):
-        directory = _texture_directory(model)
-        files = [p for p in directory.iterdir() if p.is_file()] if directory else []
-        names = {p.name.casefold(): p for p in files}
-        hashes = {}
-        for path in files:
-            relative = 'Characters/%s/%s/Textures/%s.tex' % (character.name, model.parent.name, path.stem)
-            hashes[_fnv(relative)] = path
+        # Some donors keep their clothing textures in the character's
+        # BaseModel/Textures (their materials point there). Search it after
+        # the attire's own Textures folder; the attire's files win on a clash.
+        folders = [(model.parent.name, _texture_directory(model))]
+        if role == 'donor_clothing':
+            base_folder = next((p for p in Path(character).iterdir()
+                                if p.is_dir() and p.name.casefold() == 'basemodel'), None)
+            if base_folder is not None and base_folder != model.parent:
+                folders.append((base_folder.name, _texture_directory(base_folder / 'x')))
+        names, hashes = {}, {}
+        for folder_name, directory in folders:
+            for path in ([p for p in directory.iterdir() if p.is_file()] if directory else []):
+                names.setdefault(path.name.casefold(), path)
+                relative = 'Characters/%s/%s/Textures/%s.tex' % (character.name, folder_name, path.stem)
+                hashes.setdefault(_fnv(relative), path)
         catalogs[role] = (names, hashes)
     output_prefix = 'Characters/%s/%s/Textures/' % (job['base_character'].name, job['base_attire'].parent.name)
     copied, mapping_report = {}, []
@@ -884,7 +1016,962 @@ class _Tee(io.TextIOBase):
         self.stream.flush()
 
 
-def _fit(body_parts, bundle, enabled, report, warnings):
+_DONOR_HIDDEN = {}
+
+
+def _mark_donor_hidden(job, clothing, report, depth=2.0):
+    """Record garment vertices that sit inside the DONOR's own body.
+
+    Mod authors often tuck panels deep inside the body on purpose (e.g. the
+    back of a racerback singlet), relying on the skin to hide them. Only
+    vertices more than ``depth`` cm deep count: snug edges of tapes and
+    bands sit just under the skin and must still cover it (MJF wrist tapes). Those parts must
+    stay hidden on the new body too: they are never pushed out, and they never
+    count as fabric that covers skin, so the skin over them is not masked.
+    """
+    _DONOR_HIDDEN.clear()
+    tree = job.get('_donor_body_tree')
+    _DONOR_TREE['tree'] = tree
+    summary = {}
+    if tree is None:
+        report['donor_hidden_parts'] = {'available': False}
+        return
+    open_tris = job.get('_donor_body_open_tris') or set()
+    for obj in clothing:
+        hidden = set()
+        for vertex in obj.data.vertices:
+            point = obj.matrix_world @ vertex.co
+            location, normal, index, distance = tree.find_nearest(point)
+            if location is None or normal is None:
+                continue
+            signed = (point - location).dot(normal.normalized())
+            # Next to an open cut the nearest point is the cut's rim, off to
+            # the side: a tucked panel sits straight behind the skin instead.
+            if index in open_tris and -signed < .95 * distance:
+                continue
+            if signed < -depth:
+                hidden.add(vertex.index)
+        _DONOR_HIDDEN[obj.name] = hidden
+        summary[clean_mesh(obj.data.name)] = len(hidden)
+    report['donor_hidden_parts'] = {'available': True, 'vertices_hidden_by_donor_body': summary}
+
+
+def _conform_tight_garments(body_parts, bundle, report, warnings, *, inside=25.0, float_gap=2.0,
+                            clearance=.3, passes=4, iterations=80, deep=.05, deep_count=800):
+    """Push deeply buried donor garments out to the base body, keeping their shape.
+
+    Only garments with at least ``deep_count`` vertices more than ``deep`` cm
+    under the skin are moved (e.g. a donor singlet on a bigger base body):
+    masks cannot hide skin over fabric buried that deep without opening holes.
+    Smaller pieces (tapes, pads, shoes) are left exactly as before.
+
+    Donor gear is shaped for the donor's body: on a bigger base it sits inside
+    (skin shows through), on a thinner base it floats (an oversized kneepad).
+    Only two kinds of vertex get a target: vertices under the skin (pushed to
+    ``clearance`` above it) and inner-surface vertices that float more than
+    ``float_gap`` cm off the skin (pulled to ``float_gap``). Every other vertex
+    follows through a smooth (harmonic) displacement field over the garment's
+    edges, so thickness, layers, seams and outer shape are kept. Tight gear
+    only; loose garments, physics cages, hair and interior items are left
+    alone. Shape keys receive the same offsets.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    verts, tris = [], []
+    for obj in body_parts:
+        offset = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        obj.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in obj.data.loop_triangles)
+    body = BVHTree.FromPolygons(verts, tris, all_triangles=True)
+
+    def measure(obj):
+        world = obj.matrix_world
+        normal_matrix = world.to_3x3().inverted().transposed()
+        rows = []
+        for vertex in obj.data.vertices:
+            point = world @ vertex.co
+            location, normal, _, _ = body.find_nearest(point)
+            if location is None:
+                rows.append(None)
+                continue
+            normal = normal.normalized()
+            rows.append((point, location, normal, (point - location).dot(normal),
+                         (normal_matrix @ vertex.normal).normalized()))
+        return rows
+
+    results = []
+    for obj in bundle['clothing']:
+        name = clean_mesh(obj.data.name)
+        folded = name.casefold()
+        if folded.startswith('s_') or 'mouthguard' in folded or 'mouth_guard' in folded or not obj.data.polygons:
+            continue
+        rows = measure(obj)
+        gaps = sorted(abs(r[3]) for r in rows if r is not None)
+        if not gaps:
+            continue
+        median = gaps[len(gaps) // 2]
+        in_band = sum(1 for r in rows if r is not None and -inside <= r[3] <= 8.0) / len(rows)
+        if median > 5.0 or in_band < .9:
+            results.append({'mesh': name, 'status': 'loose_left_alone', 'median_gap_cm': round(median, 2)})
+            continue
+        hidden_by_design = _DONOR_HIDDEN.get(obj.name, set())
+        buried = sum(1 for i, r in enumerate(rows) if r is not None and r[3] < -deep and i not in hidden_by_design)
+        if buried < deep_count:
+            results.append({'mesh': name, 'status': 'not_buried_left_alone', 'deeply_buried_vertices': buried})
+            continue
+        neighbors = [[] for _ in rows]
+        for edge in obj.data.edges:
+            a, b = edge.vertices
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+        keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+        under_before = sum(1 for r in rows if r is not None and r[3] < -.05)
+        floating_before = sum(1 for r in rows if r is not None and r[3] > float_gap and r[4].dot(r[2]) < -.3)
+        moved, largest, used = set(), 0.0, 0
+        for used in range(1, passes + 1):
+            targets = {}
+            for i, row in enumerate(rows):
+                if row is None:
+                    continue
+                point, location, normal, signed, vnormal = row
+                if i in hidden_by_design:
+                    targets[i] = Vector()  # tucked inside the donor's body by design
+                elif -inside <= signed < -.05:
+                    targets[i] = location + normal * clearance - point
+                elif signed > 1.0:
+                    # Already clear of the skin: pinned, so edges, hems and
+                    # straps keep their place and only buried areas move.
+                    targets[i] = Vector()
+            if not targets:
+                break
+            field = [targets.get(i, Vector()) for i in range(len(rows))]
+            for _ in range(iterations):
+                field = [targets[i] if i in targets else
+                         (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                         for i in range(len(rows))]
+            inverse = obj.matrix_world.inverted().to_3x3()
+            step = 0.0
+            for i, vertex in enumerate(obj.data.vertices):
+                if field[i].length < 1e-5:
+                    continue
+                delta = inverse @ field[i]
+                vertex.co = vertex.co + delta
+                for key in keys:
+                    key.data[i].co = key.data[i].co + delta
+                moved.add(i)
+                step = max(step, field[i].length)
+            obj.data.update()
+            largest = max(largest, step)
+            rows = measure(obj)
+            if step < .05:
+                break
+        under_after = sum(1 for r in rows if r is not None and r[3] < -.05)
+        floating_after = sum(1 for r in rows if r is not None and r[3] > float_gap + .2 and r[4].dot(r[2]) < -.3)
+        results.append({'mesh': name, 'status': 'conformed' if moved else 'already_fits',
+                        'median_gap_cm': round(median, 2), 'moved_vertices': len(moved),
+                        'largest_move_cm': round(largest, 2), 'passes': used,
+                        'under_skin_before': under_before, 'under_skin_after': under_after,
+                        'floating_before': floating_before, 'floating_after': floating_after})
+    report['conform'] = results
+    conformed = [r['mesh'] for r in results if r['status'] == 'conformed']
+    if conformed:
+        warnings.append('Pushed deeply buried donor gear out to the base body (shape kept): %s. Check it in the viewer and in game.'
+                        % ', '.join(conformed))
+
+
+def _skin_gaps(body_parts, obj):
+    """Per-vertex signed gap (cm) of ``obj`` above the body skin, plus local positions."""
+    from mathutils.bvhtree import BVHTree
+    key = tuple(o.name for o in body_parts)
+    if _SKIN_TREE.get('key') != key:
+        verts, tris = [], []
+        for part in body_parts:
+            offset = len(verts)
+            verts.extend(part.matrix_world @ v.co for v in part.data.vertices)
+            part.data.calc_loop_triangles()
+            tris.extend(tuple(offset + i for i in t.vertices) for t in part.data.loop_triangles)
+        _SKIN_TREE.update(key=key, tree=BVHTree.FromPolygons(verts, tris, all_triangles=True))
+    tree = _SKIN_TREE['tree']
+    rows = []
+    for vertex in obj.data.vertices:
+        point = obj.matrix_world @ vertex.co
+        location, normal, _, _ = tree.find_nearest(point)
+        if location is None or normal is None:
+            rows.append(None)
+            continue
+        normal = normal.normalized()
+        rows.append(((point - location).dot(normal), normal, vertex.co.copy()))
+    return rows
+
+
+_SKIN_TREE = {}
+
+
+def _settle_flare(body_parts, obj, before, slack=.6):
+    """Undo fit pushes that left fabric floating well off the skin.
+
+    Pushing a small garment (a hand tape) out of bigger knuckles can carry
+    its edge far past the skin, so it flares into a cup. A vertex the fit
+    moved may float at most ``slack`` cm further out than it sat on the
+    donor's body; any extra is pulled straight back toward the skin.
+    """
+    after = _skin_gaps(body_parts, obj)
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    inverse = obj.matrix_world.inverted().to_3x3()
+    settled = 0
+    for i, vertex in enumerate(obj.data.vertices):
+        old, new = before[i], after[i]
+        if old is None or new is None or (vertex.co - old[2]).length < .05:
+            continue
+        cap = max(old[0], 0.0) + slack
+        if new[0] <= cap:
+            continue
+        delta = inverse @ (-new[1] * (new[0] - cap))
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        settled += 1
+    if settled:
+        obj.data.update()
+    return settled
+
+
+_DONOR_TREE = {}
+
+
+def _mold_from_donor(body_parts, obj, before, *, near=(-2.0, 3.0), floor=.12, smooth=6, iterations=60):
+    """Mold the donor's piece onto the new body, keeping its fit.
+
+    Each vertex within ``near`` cm of the donor's skin keeps the spot it
+    covers and its distance off the skin: it is placed at the matching spot
+    of the new body, the same distance out (at least ``floor`` cm). Points
+    farther away (loose fabric) or tucked deep inside follow their
+    neighbours through a smooth field, so the piece keeps its shape. The
+    offsets are smoothed over the mesh so edges stay straight. Shape keys
+    receive the same offsets.
+    """
+    from mathutils import Vector
+    donor = _DONOR_TREE.get('tree')
+    if donor is None:
+        return {'applied': False, 'reason': 'donor body unavailable'}
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    for i, vertex in enumerate(obj.data.vertices):
+        if before[i] is None:
+            continue
+        delta = before[i][2] - vertex.co
+        if delta.length > 1e-7:
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+    obj.data.update()
+    _skin_gaps(body_parts, obj)  # builds the new-body tree
+    body = _SKIN_TREE['tree']
+    world = obj.matrix_world
+    targets = {}
+    for i, vertex in enumerate(obj.data.vertices):
+        point = world @ vertex.co
+        location, normal, _, _ = donor.find_nearest(point)
+        if location is None or normal is None:
+            continue
+        normal = normal.normalized()
+        gap = (point - location).dot(normal)
+        if not near[0] <= gap <= near[1]:
+            continue
+        spot, spot_normal, _, _ = body.find_nearest(location)
+        if spot is None or spot_normal is None:
+            continue
+        # Keep the tangential offset too, so seams and wraps keep their place.
+        tangent = (point - location) - normal * gap
+        targets[i] = spot + tangent + spot_normal.normalized() * max(gap, floor) - point
+    if not targets:
+        return {'applied': False, 'reason': 'nothing near the donor body'}
+    neighbors = [[] for _ in obj.data.vertices]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    count = len(obj.data.vertices)
+    # Smooth the molded offsets a little (removes zigzag between nearby
+    # points that map to different spots), then fill the rest harmonically.
+    field = [targets.get(i, Vector()) for i in range(count)]
+    for _ in range(smooth):
+        field = [(field[i] + sum((field[j] for j in neighbors[i] if j in targets), Vector()))
+                 / (1 + sum(1 for j in neighbors[i] if j in targets)) if i in targets else field[i]
+                 for i in range(count)]
+    fixed = {i: field[i] for i in targets}
+    for _ in range(iterations):
+        field = [fixed[i] if i in fixed else
+                 (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                 for i in range(count)]
+    inverse = world.inverted().to_3x3()
+    largest = 0.0
+    for i, vertex in enumerate(obj.data.vertices):
+        if field[i].length < 1e-6:
+            continue
+        delta = inverse @ field[i]
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        largest = max(largest, field[i].length)
+    obj.data.update()
+    rows = _skin_gaps(body_parts, obj)
+    # Bigger knuckles or muscles can still poke through: lift those points
+    # just above the skin; points already clear stay, the rest follow.
+    for _ in range(4):
+        push = {}
+        for i, row in enumerate(rows):
+            if row is None or (before[i] is not None and before[i][0] < near[0]):
+                continue
+            if row[0] < floor - .04:
+                push[i] = row[1] * (floor - row[0])
+            elif row[0] > floor + .3:
+                push[i] = Vector()
+        if not any(v.length > 1e-5 for v in push.values()):
+            break
+        field = [push.get(i, Vector()) for i in range(count)]
+        for _ in range(iterations):
+            field = [push[i] if i in push else
+                     (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                     for i in range(count)]
+        for i, vertex in enumerate(obj.data.vertices):
+            if field[i].length < 1e-6:
+                continue
+            delta = inverse @ field[i]
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+        obj.data.update()
+        rows = _skin_gaps(body_parts, obj)
+    final = [r[0] for r in rows if r is not None]
+    return {'applied': True, 'molded_vertices': len(targets), 'largest_move_cm': round(largest, 2),
+            'under_skin_after': sum(1 for g in final if g < -.05),
+            'max_gap_cm': round(max(final), 2) if final else None}
+
+
+def _smooth_refit(body_parts, obj, before, clearance, *, pin=1.0, passes=4, iterations=60):
+    """Refit a small garment with one smooth displacement field.
+
+    Starts again from the donor shape (``before``). Vertices under the skin
+    get a target ``clearance`` above it, vertices more than ``pin`` cm clear
+    stay put, and every other vertex follows a harmonic (averaged) field over
+    the mesh edges, so edges stay straight and the piece keeps its shape.
+    Shape keys receive the same offsets.
+    """
+    from mathutils import Vector
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    for i, vertex in enumerate(obj.data.vertices):
+        if before[i] is None:
+            continue
+        delta = before[i][2] - vertex.co
+        if delta.length > 1e-7:
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+    obj.data.update()
+    neighbors = [[] for _ in obj.data.vertices]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    inverse = obj.matrix_world.inverted().to_3x3()
+    largest, rows = 0.0, before
+    for _ in range(passes):
+        targets = {}
+        for i, row in enumerate(rows):
+            if row is None:
+                continue
+            gap, normal = row[0], row[1]
+            if before[i] is not None and before[i][0] < -2.0:
+                targets[i] = Vector()  # tucked deep inside on purpose
+            elif gap < clearance - .02:
+                targets[i] = normal * (clearance - gap)
+            elif gap > pin:
+                targets[i] = Vector()
+        if not any(t.length > 1e-5 for t in targets.values()):
+            break
+        field = [targets.get(i, Vector()) for i in range(len(rows))]
+        for _ in range(iterations):
+            field = [targets[i] if i in targets else
+                     (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                     for i in range(len(rows))]
+        step = 0.0
+        for i, vertex in enumerate(obj.data.vertices):
+            if field[i].length < 1e-5:
+                continue
+            delta = inverse @ field[i]
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+            step = max(step, field[i].length)
+        obj.data.update()
+        largest = max(largest, step)
+        rows = _skin_gaps(body_parts, obj)
+        if step < .03:
+            break
+    final = [r[0] for r in rows if r is not None]
+    return {'largest_move_cm': round(largest, 2),
+            'under_skin_after': sum(1 for g in final if g < 0),
+            'max_gap_cm': round(max(final), 2) if final else None}
+
+
+def _layer_snapshot(clothing):
+    """World positions of every garment before fitting (donor layering)."""
+    return {obj.name: [obj.matrix_world @ v.co for v in obj.data.vertices]
+            for obj in clothing if not clean_mesh(obj.data.name).startswith('S_')}
+
+
+def _keep_layers(clothing, before, *, contact=2.0, share=.85, min_contact=30, radius=3.0, fade=4.0):
+    """Keep a piece worn over another piece on the donor over it.
+
+    Fitting moves each garment out of the body on its own, so an inner layer
+    pushed out of a bigger neck (a jacket collar) can come out through the
+    outer layer (a scarf). The inner piece keeps its fit. Each outer vertex
+    takes the average move of the inner fabric within ``radius`` cm of it
+    (measured on the donor, by distance, so two-sided fabric is no problem)
+    when that is larger than its own move, fading back to its own move over
+    ``fade`` cm. The two layers then move together, as on the donor. Only
+    clear layering counts (most touching points outside); pairs that each
+    look worn over the other (kneepad and boot top) are left alone. Shape
+    keys get the same offsets.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    pieces = [o for o in clothing if o.name in before]
+    if len(pieces) < 2:
+        return []
+    trees = {}
+    for o in pieces:
+        o.data.calc_loop_triangles()
+        trees[o.name] = BVHTree.FromPolygons(before[o.name], [tuple(t.vertices) for t in o.data.loop_triangles],
+                                             all_triangles=True)
+
+    def worn_over(outer, inner):
+        outside = inside = 0
+        for point in before[outer.name]:
+            loc, normal, _, _ = trees[inner.name].find_nearest(point, contact)
+            if loc is None or normal is None:
+                continue
+            if (point - loc).dot(normal.normalized()) > -.05:
+                outside += 1
+            else:
+                inside += 1
+        return outside >= min_contact and outside >= share * (outside + inside)
+
+    over = {(a.name, b.name): (a, b) for a in pieces for b in pieces if a is not b and worn_over(a, b)}
+    results = []
+    for (a_name, b_name), (outer, inner) in over.items():
+        if (b_name, a_name) in over:
+            continue  # each looks worn over the other: unclear, leave both
+        inner_world = inner.matrix_world
+        inner_moves = [inner_world @ v.co - before[b_name][i] for i, v in enumerate(inner.data.vertices)]
+        kd = KDTree(len(inner_moves))
+        for i, point in enumerate(before[b_name]):
+            kd.insert(point, i)
+        kd.balance()
+        world = outer.matrix_world
+        own = [world @ v.co - before[a_name][i] for i, v in enumerate(outer.data.vertices)]
+        follow = {}
+        for i, point in enumerate(before[a_name]):
+            found = kd.find_range(point, radius)
+            if not found:
+                continue
+            total, weight = Vector(), 0.0
+            for _, j, dist in found:
+                w = 1.0 - dist / radius
+                total += inner_moves[j] * w
+                weight += w
+            if weight > 0:
+                move = total / weight
+                if move.length > own[i].length + .02:
+                    follow[i] = move
+        if not follow:
+            continue
+        # Fade to the outer piece's own fit away from the inner piece.
+        near = KDTree(len(follow))
+        for i in follow:
+            near.insert(before[a_name][i], i)
+        near.balance()
+        keys = outer.data.shape_keys.key_blocks if outer.data.shape_keys else ()
+        inverse = world.inverted().to_3x3()
+        largest, moved = 0.0, 0
+        for i, vertex in enumerate(outer.data.vertices):
+            if i in follow:
+                target = follow[i]
+            else:
+                hit = near.find(before[a_name][i])
+                if hit[1] is None or hit[2] >= fade:
+                    continue
+                w = 1.0 - hit[2] / fade
+                w = w * w * (3 - 2 * w)
+                target = own[i] + (follow[hit[1]] - own[i]) * w
+            change = target - own[i]
+            if change.length < 1e-5:
+                continue
+            delta = inverse @ change
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+            largest = max(largest, change.length)
+            moved += 1
+        outer.data.update()
+        results.append({'mesh': clean_mesh(outer.data.name), 'follows': clean_mesh(inner.data.name),
+                        'following_vertices': len(follow), 'moved_vertices': moved,
+                        'largest_change_cm': round(largest, 2)})
+    for (a_name, b_name), (outer, inner) in over.items():
+        if (b_name, a_name) in over:
+            continue
+        lifted = _lift_over(outer, inner, before, trees[b_name], contact)
+        if lifted:
+            for row in results:
+                if row['mesh'] == clean_mesh(outer.data.name) and row['follows'] == clean_mesh(inner.data.name):
+                    row.update(lifted)
+                    break
+            else:
+                results.append(dict({'mesh': clean_mesh(outer.data.name), 'follows': clean_mesh(inner.data.name)}, **lifted))
+    return results
+
+
+def _lift_over(outer, inner, before, donor_inner, contact, *, clearance=.12, max_push=3.0, full=1.0, fade=4.0):
+    """Lift outer fabric still under the inner piece after following it.
+
+    Following averages the inner piece's moves, so where the inner piece
+    was pushed out a lot (a shirt over a bigger belly) the outer piece (the
+    jacket front) can stay under it. Every outer vertex that was outside the
+    inner piece on the donor and is now inside it (or touching) goes back
+    out to its donor gap, at most 0.3 cm and at least ``clearance``.
+    Vertices that were under it on the donor (design) are left alone.
+    """
+    from mathutils.bvhtree import BVHTree
+    body = _SKIN_TREE.get('tree')
+
+    def away_from_body(point, normal):
+        # Two-sided fabric (a folded shirt cuff, a sleeve lining) has faces
+        # pointing at the body; a lift along those would push the outer
+        # piece in, into the inner one. Only lift away from the body.
+        if body is None:
+            return True
+        loc, body_normal, _, _ = body.find_nearest(point)
+        return loc is None or body_normal is None or normal.dot(body_normal.normalized()) > .3
+
+    inner.data.calc_loop_triangles()
+    now = BVHTree.FromPolygons([inner.matrix_world @ v.co for v in inner.data.vertices],
+                               [tuple(t.vertices) for t in inner.data.loop_triangles], all_triangles=True)
+    world = outer.matrix_world
+    points = [world @ v.co for v in outer.data.vertices]
+    push = {}
+    for i, point in enumerate(points):
+        loc0, n0, _, _ = donor_inner.find_nearest(before[outer.name][i], contact)
+        if loc0 is None or n0 is None:
+            continue
+        was = (before[outer.name][i] - loc0).dot(n0.normalized())
+        if was <= -.05:
+            continue
+        loc, normal, _, _ = now.find_nearest(point, contact)
+        if loc is None or normal is None:
+            continue
+        normal = normal.normalized()
+        gap = (point - loc).dot(normal)
+        want = max(clearance, min(was, .3))
+        if gap < want - .02 and away_from_body(point, normal):
+            push[i] = normal * min(want - gap, max_push)
+    # The other way round: inner points that were under the outer piece on
+    # the donor and now come up through the middle of an outer face (a shirt
+    # cuff through a sleeve that fitting moved). Lift that face's corners.
+    outer.data.calc_loop_triangles()
+    tris = [tuple(t.vertices) for t in outer.data.loop_triangles]
+    over_now = BVHTree.FromPolygons(points, tris, all_triangles=True)
+    over_then = BVHTree.FromPolygons(before[outer.name], tris, all_triangles=True)
+    inner_world = inner.matrix_world
+    inner_now = [inner_world @ v.co for v in inner.data.vertices]
+    inner_then = before[inner.name]
+    # Corners and points across each inner face: a big shirt face under a
+    # fine sleeve can come through in its middle with all corners under.
+    weights = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1 / 3, 1 / 3, 1 / 3), (.5, .5, 0), (0, .5, .5), (.5, 0, .5),
+               (2 / 3, 1 / 6, 1 / 6), (1 / 6, 2 / 3, 1 / 6), (1 / 6, 1 / 6, 2 / 3)]
+    samples = []
+    for t in inner.data.loop_triangles:
+        a, b, c = t.vertices
+        if max(a, b, c) >= len(inner_then):
+            continue
+        for wa, wb, wc in weights:
+            samples.append((inner_then[a] * wa + inner_then[b] * wb + inner_then[c] * wc,
+                            inner_now[a] * wa + inner_now[b] * wb + inner_now[c] * wc))
+    for then, point in samples:
+        loc0, n0, _, _ = over_then.find_nearest(then, contact)
+        if loc0 is None or n0 is None or (then - loc0).dot(n0.normalized()) > -.03:
+            continue
+        loc, normal, tri, _ = over_now.find_nearest(point, contact)
+        if loc is None or normal is None:
+            continue
+        normal = normal.normalized()
+        need = (point - loc).dot(normal) + clearance
+        if need <= .02 or not away_from_body(point, normal):
+            continue
+        lift = normal * min(need, max_push)
+        for i in tris[tri]:
+            if i not in push or push[i].length < lift.length:
+                push[i] = lift
+    if not push:
+        return {}
+    largest, moved = _spread_push(outer, points, push, full, fade)
+    return {'lifted_over_vertices': len(push), 'lift_moved_vertices': moved, 'largest_lift_cm': round(largest, 2)}
+
+
+def _relift_layers(clothing, before, layering, contact=2.0):
+    """Run the lift again for every layered pair after the jacket smoothing,
+    which averages moves and can pull a lifted front back under the shirt."""
+    from mathutils.bvhtree import BVHTree
+    by_mesh = {clean_mesh(o.data.name): o for o in clothing if o.name in before}
+    results = []
+    for row in layering or ():
+        outer, inner = by_mesh.get(row['mesh']), by_mesh.get(row['follows'])
+        if outer is None or inner is None:
+            continue
+        inner.data.calc_loop_triangles()
+        donor_inner = BVHTree.FromPolygons(before[inner.name], [tuple(t.vertices) for t in inner.data.loop_triangles],
+                                           all_triangles=True)
+        lifted = _lift_over(outer, inner, before, donor_inner, contact)
+        if lifted:
+            results.append(dict({'mesh': row['mesh'], 'follows': row['follows']}, **lifted))
+    return results
+
+
+def _spread_push(obj, points, push, full, fade):
+    """Apply per-vertex pushes, spread by distance with a smooth falloff.
+
+    Every vertex takes the largest nearby push, fully within ``full`` cm and
+    fading to nothing at ``fade`` cm, so two-sided fabric moves together and
+    no ridge shows. Shape keys get the same offsets.
+    """
+    from mathutils.kdtree import KDTree
+    lifted = KDTree(len(push))
+    for i in push:
+        lifted.insert(points[i], i)
+    lifted.balance()
+    field = {}
+    for i, point in enumerate(points):
+        best = None
+        for _, j, dist in lifted.find_range(point, fade):
+            weight = 1.0 if dist <= full else max(0.0, (fade - dist) / (fade - full))
+            weight = weight * weight * (3 - 2 * weight)
+            candidate = push[j] * weight
+            if best is None or candidate.length > best.length:
+                best = candidate
+        if best is not None and best.length > 1e-6:
+            field[i] = best
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    inverse = obj.matrix_world.inverted().to_3x3()
+    largest = 0.0
+    for i, move in field.items():
+        delta = inverse @ move
+        vertex = obj.data.vertices[i]
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        largest = max(largest, move.length)
+    obj.data.update()
+    return largest, len(field)
+
+
+def _smooth_moves(clothing, before, nearby, body_parts, *, radius=2.5, iterations=6, spike=.15, edge_iterations=12):
+    """Even out a jacket's moves where it meets other pieces.
+
+    Works on how far each vertex moved from its donor position, not on the
+    shape, so every donor detail is kept. Only jackets/coats, and only near
+    the kept base tape (8 cm) or a piece worn over the jacket (the scarf,
+    4 cm): cuffs and collar. Never pulls fabric closer to the body than
+    its fit left it, so no skin comes through. First every vertex there takes the average move
+    of all jacket vertices within ``radius`` cm (by distance, so a collar's
+    outer shell and lining move together, no lining shows); then any vertex
+    still sticking out from its edge neighbours by more than ``spike`` cm is
+    pulled toward them, so nothing sticks up.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    results = []
+    if not nearby:
+        return results
+    for obj in clothing:
+        name = clean_mesh(obj.data.name)
+        if not name.casefold().startswith('m_jacket') or obj.name not in before:
+            continue
+        others = [(o, d) for o, d in nearby if o is not obj]
+        if not others:
+            continue
+        world = obj.matrix_world
+        start = before[obj.name]
+        moved = [world @ v.co - start[i] for i, v in enumerate(obj.data.vertices)]
+        region = set()
+        for piece, near in others:
+            piece.data.calc_loop_triangles()
+            close = BVHTree.FromPolygons([piece.matrix_world @ v.co for v in piece.data.vertices],
+                                         [tuple(tri.vertices) for tri in piece.data.loop_triangles], all_triangles=True)
+            region |= {i for i, v in enumerate(obj.data.vertices) if close.find_nearest(world @ v.co, near)[0] is not None}
+        region = sorted(region)
+        fitted_gaps = _skin_gaps(body_parts, obj)
+        if not region:
+            continue
+        kd = KDTree(len(start))
+        for i, point in enumerate(start):
+            kd.insert(point, i)
+        kd.balance()
+        groups = {i: [j for _, j, _ in kd.find_range(start[i], radius)] for i in region}
+        for _ in range(iterations):
+            moved = list(moved) if False else moved
+            nxt = list(moved)
+            for i in region:
+                found = groups[i]
+                nxt[i] = sum((moved[j] for j in found), Vector()) / len(found)
+            moved = nxt
+        neighbors = [[] for _ in obj.data.vertices]
+        for edge in obj.data.edges:
+            a, b = edge.vertices
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+        inside = set(region)
+        for _ in range(edge_iterations):
+            nxt = list(moved)
+            for i in region:
+                ns = neighbors[i]
+                if not ns:
+                    continue
+                mean = sum((moved[j] for j in ns), Vector()) / len(ns)
+                if (moved[i] - mean).length > spike:
+                    nxt[i] = (moved[i] + mean) * .5
+            moved = nxt
+        keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+        inverse = world.inverted().to_3x3()
+        largest, count = 0.0, 0
+        body = _SKIN_TREE['tree']
+        for i in inside:
+            vertex = obj.data.vertices[i]
+            target = start[i] + moved[i]
+            row = fitted_gaps[i]
+            if row is not None:
+                loc, normal, _, _ = body.find_nearest(target)
+                if loc is not None and normal is not None:
+                    normal = normal.normalized()
+                    gap = (target - loc).dot(normal)
+                    floor = min(row[0], 1.0)
+                    if gap < floor:
+                        target = target + normal * (floor - gap)  # never closer than its fit
+            change = target - world @ vertex.co
+            if change.length < 1e-5:
+                continue
+            delta = inverse @ change
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+            largest = max(largest, change.length)
+            count += 1
+        obj.data.update()
+        results.append({'mesh': name, 'smoothed_vertices': count, 'largest_change_cm': round(largest, 2)})
+    return results
+
+
+def _cover_kept_pieces(clothing, kept, *, contact=2.0, clearance=.15, max_push=3.0, full=1.5, fade=6.0):
+    """Lift donor fabric that the kept base hand tape pokes through.
+
+    The base tape replaces the donor's thinner tape, so a jacket cuff that
+    covered the donor tape can end up inside the bulkier base tape. Cuff
+    vertices inside (or touching) the tape need a lift just outside it.
+    The lift is spread by distance, not along mesh edges, so a cuff's outer
+    shell and inner lining (separate layers) move together and no lining
+    ring shows: every vertex takes the largest nearby lift, fully within
+    ``full`` cm and fading to nothing at ``fade`` cm. Shape keys get the same
+    offsets.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    if not kept:
+        return []
+    verts, tris = [], []
+    for obj in kept:
+        offset = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        obj.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in obj.data.loop_triangles)
+    tape = BVHTree.FromPolygons(verts, tris, all_triangles=True)
+    results = []
+    for obj in clothing:
+        if clean_mesh(obj.data.name).startswith('S_'):
+            continue
+        world = obj.matrix_world
+        points = [world @ v.co for v in obj.data.vertices]
+        push = {}
+        for i, point in enumerate(points):
+            loc, normal, _, _ = tape.find_nearest(point, contact)
+            if loc is None or normal is None:
+                continue
+            normal = normal.normalized()
+            gap = (point - loc).dot(normal)
+            if gap < clearance:
+                push[i] = normal * min(clearance - gap, max_push)
+        if not push:
+            continue
+        largest, moved = _spread_push(obj, points, push, full, fade)
+        results.append({'mesh': clean_mesh(obj.data.name), 'lifted_vertices': len(push),
+                        'moved_vertices': moved, 'largest_move_cm': round(largest, 2)})
+    return results
+
+
+def _even_fit_push(obj, start, *, radius=5.0, iterations=4):
+    """Even out a partial fit's push on a big shirt or pants.
+
+    The capped per-point fit pushes some vertices the full limit and their
+    neighbours nothing, which reads as lumps over a muscular chest. Each
+    vertex instead takes the average push of the donor-shape vertices within
+    ``radius`` cm, a few times over; only the push is averaged, so donor
+    detail is kept. The caller fits again afterwards to clear the skin.
+    """
+    from mathutils import Vector
+    from mathutils.kdtree import KDTree
+    world = obj.matrix_world
+    moved = [world @ v.co - start[i] for i, v in enumerate(obj.data.vertices)]
+    if not any(m.length > 1e-6 for m in moved):
+        return {'evened_vertices': 0}
+    kd = KDTree(len(start))
+    for i, point in enumerate(start):
+        kd.insert(point, i)
+    kd.balance()
+    groups = [[j for _, j, _ in kd.find_range(point, radius)] for point in start]
+    for _ in range(iterations):
+        moved = [sum((moved[j] for j in group), Vector()) / len(group) for group in groups]
+    inverse = world.inverted()
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    changed = 0
+    for i, vertex in enumerate(obj.data.vertices):
+        target = inverse @ (start[i] + moved[i])
+        delta = target - vertex.co
+        if delta.length <= 1e-7:
+            continue
+        vertex.co = target
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        changed += 1
+    obj.data.update()
+    return {'evened_vertices': changed, 'radius_cm': radius,
+            'largest_push_cm': round(max(m.length for m in moved), 2)}
+
+
+def _keep_deep_spots(obj, start, before, limit, *, radius=4.0, fade=5.0):
+    """Leave a big shirt or pants in its donor shape where the body is too deep to fit.
+
+    When the base body is much bigger than the donor's (a muscular chest,
+    thick calves), the donor fabric sits deeper inside it than the fit may
+    move (``limit``). The capped fit then pushes those spots only part way:
+    the fabric stays under the skin anyway, but now with lumps and knee
+    creases. There the push is undone: vertices within ``radius`` cm of a
+    spot deeper than ``limit`` go back to the donor shape, fading back to
+    the fitted shape over ``fade`` cm. The skin poking through right in
+    front of the fabric is hidden by the body hide-masks, which the swap
+    builds after fitting. Shallow spots (hips, waist) keep their fit.
+    """
+    from mathutils.kdtree import KDTree
+    seeds = [i for i, row in enumerate(before) if row is not None and row[0] < -limit]
+    if not seeds:
+        return {'deep_vertices': 0, 'restored_vertices': 0}
+    kd = KDTree(len(seeds))
+    for k, i in enumerate(seeds):
+        kd.insert(start[i], k)
+    kd.balance()
+    world = obj.matrix_world
+    inverse = world.inverted()
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    restored = 0
+    for i, vertex in enumerate(obj.data.vertices):
+        _, _, distance = kd.find(start[i])
+        if distance is None or distance >= radius + fade:
+            continue
+        weight = 1.0 if distance <= radius else 1.0 - (distance - radius) / fade
+        weight = weight * weight * (3 - 2 * weight)
+        current = world @ vertex.co
+        target = inverse @ (current + (start[i] - current) * weight)
+        delta = target - vertex.co
+        if delta.length <= 1e-7:
+            continue
+        vertex.co = target
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        restored += 1
+    obj.data.update()
+    return {'deep_vertices': len(seeds), 'restored_vertices': restored,
+            'radius_cm': radius, 'fade_cm': fade}
+
+
+def _ease_out_shallow(body_parts, obj, *, depth=9.0, clearance=.4, radius=6.0, rounds=6):
+    """Close small holes in an unfitted garment without making it hug the body.
+
+    Where the base body comes through the donor fabric by less than ``depth``
+    cm (waist sides, sleeve hems), the fabric is eased out to ``clearance``
+    above the skin. Each vertex takes the largest needed push within
+    ``radius`` cm, faded with smoothstep, so the fabric lifts as one broad
+    gentle bulge instead of following abs and pecs. Deeper spots and points
+    tucked inside the donor body by design are left alone.
+    """
+    from mathutils import Vector
+    from mathutils.kdtree import KDTree
+    tucked = _DONOR_HIDDEN.get(obj.name, set())
+    world = obj.matrix_world
+    inverse = world.inverted()
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    count = len(obj.data.vertices)
+    total = [Vector() for _ in range(count)]
+    history = []
+    for _ in range(rounds):
+        rows = _skin_gaps(body_parts, obj)
+        need = {i: (clearance - row[0], row[1]) for i, row in enumerate(rows)
+                if row is not None and i not in tucked and -depth < row[0] < clearance}
+        history.append(len(need))
+        if not need:
+            break
+        points = [world @ v.co for v in obj.data.vertices]
+        kd = KDTree(len(need))
+        for k, i in enumerate(need):
+            kd.insert(points[i], i)
+        kd.balance()
+        pushes = []
+        for j in range(count):
+            best = Vector()
+            if j not in tucked:
+                for _, i, distance in kd.find_range(points[j], radius):
+                    weight = 1.0 - distance / radius
+                    weight = weight * weight * (3 - 2 * weight)
+                    push = need[i][1] * (need[i][0] * weight)
+                    if push.length > best.length:
+                        best = push
+            pushes.append(best)
+        # Average the push over close neighbours so the lift has no ridges;
+        # later rounds top up anything this leaves short.
+        if any(p.length > 1e-6 for p in pushes):
+            near = KDTree(count)
+            for j, point in enumerate(points):
+                near.insert(point, j)
+            near.balance()
+            groups = [[k for _, k, _ in near.find_range(point, radius * .5)] for point in points]
+            for _ in range(2):
+                pushes = [sum((pushes[k] for k in group), Vector()) / len(group) for group in groups]
+        for j, vertex in enumerate(obj.data.vertices):
+            best = pushes[j]
+            if j in tucked or best.length <= 1e-6:
+                continue
+            delta = (inverse.to_3x3() @ best)
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[j].co = key.data[j].co + delta
+            total[j] += best
+        obj.data.update()
+    return {'status': 'unfitted_by_choice_eased', 'shallow_points_per_round': history,
+            'eased_vertices': sum(1 for t in total if t.length > 1e-6),
+            'largest_ease_cm': round(max((t.length for t in total), default=0.0), 2),
+            'depth_cm': depth, 'radius_cm': radius}
+
+
+def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
         return
@@ -898,6 +1985,12 @@ def _fit(body_parts, bundle, enabled, report, warnings):
         if name.startswith('S_'):
             fits.append({'mesh': name, 'status': 'simulation_cage_unchanged'})
             continue
+        if name.casefold() in {str(n).casefold() for n in unfitted}:
+            # Owner's choice: keep the donor shape (e.g. a smooth shirt over a
+            # more muscular body); the body hide-masks cover the skin under it.
+            # Only shallow spots where the skin would show through are eased out.
+            fits.append(dict(mesh=name, **_ease_out_shallow(body_parts, obj)))
+            continue
         try:
             if name.casefold().startswith(('m_jacket', 'm_tights')):
                 options = dict(clearance=.5, max_displacement=3.7,
@@ -908,8 +2001,20 @@ def _fit(body_parts, bundle, enabled, report, warnings):
             else:
                 options = dict(clearance=.22, max_displacement=2,
                                surface_iterations=20, surface_clearance=.12)
+            before = _skin_gaps(body_parts, obj)
+            start = [obj.matrix_world @ v.co for v in obj.data.vertices]
             item = fit_garments(body_parts, [obj], **options)
             detail = item['objects'][0]
+            if not name.casefold().startswith(('m_jacket', 'm_tights')):
+                settled = _settle_flare(body_parts, obj, before)
+                item['flare_settled_vertices'] = settled
+                if settled >= .02 * len(obj.data.vertices):
+                    # The per-point fit crumpled this piece (a hand tape over
+                    # bigger knuckles): mold the donor piece onto the new body.
+                    # A few flared points (an elbow pad edge) only get pulled back.
+                    item['mold'] = _mold_from_donor(body_parts, obj, before)
+                    if not item['mold'].get('applied'):
+                        item['smooth_refit'] = _smooth_refit(body_parts, obj, before, options['clearance'])
             if detail['interior_item']:
                 # Mouthguards and linings sit inside the body by design.
                 status = 'interior_item_unchanged'
@@ -919,6 +2024,26 @@ def _fit(body_parts, bundle, enabled, report, warnings):
                 # Every vertex stayed within the same travel limit; the ones
                 # that would need more were left for manual review.
                 status = 'applied_partial'
+                folded = name.casefold()
+                if (len(obj.data.vertices) >= 1000
+                        and not folded.startswith(('m_jacket', 'm_tights'))
+                        and not any(k in folded for k in ('wrist', 'shoe', 'boot', 'tape'))):
+                    deep = sum(1 for row in before
+                               if row is not None and row[0] < -options['max_displacement'])
+                    if deep >= .03 * len(before):
+                        # A whole area is too deep to fit (calves inside pant
+                        # legs): keep the donor shape there, masks hide the skin.
+                        item['kept_deep_spots'] = _keep_deep_spots(
+                            obj, start, before, options['max_displacement'])
+                    else:
+                        # A few deep points (pecs, belly): fit and even out in
+                        # turns so the fabric settles into a smooth shell.
+                        rounds = []
+                        for radius in (5.0, 4.0, 3.0, 2.0):
+                            rounds.append(_even_fit_push(obj, start, radius=radius))
+                            detail = fit_garments(body_parts, [obj], **options)['objects'][0]
+                            rounds[-1]['inside_after_refit'] = detail['unresolved_inside_vertices']
+                        item['even_push'] = rounds
                 warnings.append(
                     'Automatic fit moved %s within its %.1f cm limit; %d vertices and %d sampled '
                     'surface points remain inside the body (deepest %.1f cm). Inspect it.'
@@ -986,6 +2111,64 @@ def _restore_base_hair_materials(job, attire, report):
                          'generated_bytes': len(generated), 'restored_bytes': len(original),
                          'sha256': hashlib.sha256(original).hexdigest(), 'textures': textures})
     return restored
+
+
+def _borrow_base_clothing_materials(job, attire, report):
+    """Use the base attire's own cloth settings for donor clothing with no material.
+
+    When the donor pack ships no .jmtl for a garment, the exporter writes a
+    bare template (no shine/roughness parameters), which reads as sheer in game.
+    The base attire's same-named material references the same texture hashes
+    (same character, attire folder and file stem), so it is used as is, still
+    pointing at the donor's textures. Only when the shader and both primary maps
+    match and every local texture it names is shipped in the output.
+    """
+    from WWE2K_MDL.Blender.Extras.jmtl_resolver import extract_full_material_metadata
+    from merge_helpers import clean_material_name
+
+    def material_dir(folder):
+        return next((p for p in folder.iterdir() if p.is_dir() and p.name.casefold() == 'materials'), None)
+
+    base_dir = material_dir(job['base_attire'].parent)
+    output_dir = attire / 'Materials'
+    if base_dir is None or not output_dir.is_dir():
+        return []
+    donor_names = set()
+    donor_root = Path(job['donor_character'])
+    for folder in [job['donor_attire'].parent] + [p for p in donor_root.iterdir() if p.is_dir()]:
+        found = material_dir(folder)
+        if found is not None:
+            donor_names.update(p.stem.casefold() for p in found.glob('*.jmtl'))
+    clothing = {clean_material_name(entry['material']).casefold()
+                for entry in report['textures']['materials'] if entry['role'] == 'donor_clothing'}
+    originals = {}
+    for path in base_dir.glob('*.jmtl'):
+        originals.setdefault(path.stem.casefold(), []).append(path)
+    base_textures = _texture_directory(job['base_attire'])
+    prefix = 'Characters/%s/%s/Textures/' % (job['base_character'].name, job['base_attire'].parent.name)
+    base_local = ({_fnv(prefix + p.stem + '.tex') for p in base_textures.iterdir() if p.is_file()}
+                  if base_textures else set())
+    shipped = {_fnv(prefix + p.stem + '.tex') for p in (attire / 'Textures').iterdir()
+               if p.is_file()} if (attire / 'Textures').is_dir() else set()
+    borrowed = []
+    for generated_path in sorted(output_dir.glob('*.jmtl')):
+        key = generated_path.stem.casefold()
+        if key not in clothing or key in donor_names or len(originals.get(key, [])) != 1:
+            continue
+        original = originals[key][0].read_bytes()
+        generated = generated_path.read_bytes()
+        before = extract_full_material_metadata(original)
+        after = extract_full_material_metadata(generated)
+        if not before or not after or any(before.get(k) != after.get(k) for k in
+                                          ('shader_byte', 'color_map_hash', 'normal_map_hash')):
+            continue
+        refs = {struct.unpack_from('<Q', original, i)[0] for i in range(len(original) - 7)}
+        if any(value in base_local and value not in shipped for value in refs):
+            continue
+        generated_path.write_bytes(original)
+        borrowed.append({'material': generated_path.name, 'source': str(originals[key][0]),
+                         'generated_bytes': len(generated), 'borrowed_bytes': len(original)})
+    return borrowed
 
 
 def _validate_exported_material_refs(attire, report):
@@ -1084,10 +2267,49 @@ def run(config):
         donor_classes = {o: _classify_mesh(o) for o in donor['meshes']}
         hair = [o for o in original_attire['meshes'] if base_classes[o] == 'hair']
         clothing = [o for o in donor['meshes'] if donor_classes[o] == 'clothing']
+        # Owner's per-piece choices: leave a donor piece out, or show an
+        # entrance-only / ring-only piece in both modes.
+        drop = {str(n).casefold() for n in job.get('drop_donor_parts', ())}
+        both = {str(n).casefold() for n in job.get('ring_and_entrance_parts', ())}
+        report['dropped_donor_parts'] = [clean_mesh(o.data.name) for o in clothing
+                                         if clean_mesh(o.data.name).casefold() in drop]
+        clothing = [o for o in clothing if clean_mesh(o.data.name).casefold() not in drop]
+        report['shown_in_ring_and_entrance'] = []
+        for o in clothing:
+            flag = int(o.mdl_properties.appearance_flag)
+            if clean_mesh(o.data.name).casefold() in both and flag & 3:
+                o.mdl_properties.appearance_flag = flag & ~3
+                report['shown_in_ring_and_entrance'].append(clean_mesh(o.data.name))
         if not hair:
             raise ValueError('No base hair/scalp/beard was confidently identified; choose a supported base attire')
         if not clothing:
             raise ValueError('No donor clothing was identified')
+        # Hand tape: the base model's own tape is made for these hands, so it
+        # replaces the donor's when both wrap the same hands (owner's choice).
+        base_tapes = [o for o in original_attire['meshes'] if base_classes[o] == 'clothing' and _hand_tape_sides(o)]
+        donor_tapes = [o for o in clothing if _hand_tape_sides(o)]
+        base_sides = set().union(*(_hand_tape_sides(o) for o in base_tapes)) if base_tapes else set()
+        donor_sides = set().union(*(_hand_tape_sides(o) for o in donor_tapes)) if donor_tapes else set()
+        tape_mats = {m.name.split(':')[0].split('.')[0].casefold() for o in base_tapes for m in o.data.materials if m}
+        other_mats = {m.name.split(':')[0].split('.')[0].casefold()
+                      for o in clothing + hair if o not in donor_tapes for m in o.data.materials if m}
+        if (job.get('use_base_hand_tape', False) and base_tapes and donor_tapes and base_sides == donor_sides
+                and not (tape_mats & other_mats)):
+            clothing = [o for o in clothing if o not in donor_tapes]
+            report['hand_tape'] = {'source': 'base', 'base': [clean_mesh(o.data.name) for o in base_tapes],
+                                   'replaced_donor': [clean_mesh(o.data.name) for o in donor_tapes],
+                                   'hands': sorted(base_sides)}
+        else:
+            base_tapes = []
+            report['hand_tape'] = {'source': 'donor', 'donor': [clean_mesh(o.data.name) for o in donor_tapes],
+                                   'base_sides': sorted(base_sides), 'donor_sides': sorted(donor_sides)}
+        # Owner's choice: keep some base pieces (e.g. boots with their fringe
+        # and physics cage) exactly as they are on the base attire.
+        keep_names = {str(n).casefold() for n in job.get('keep_base_parts', ())}
+        kept_base = [o for o in original_attire['meshes'] if o not in hair and o not in base_tapes
+                     and clean_mesh(o.data.name).casefold() in keep_names]
+        report['kept_base_parts'] = [clean_mesh(o.data.name) for o in kept_base]
+        base_tapes = base_tapes + kept_base
         # Some characters (short or painted-on hair) have no J_Hair bones. The
         # export rig is a copy of the base attire rig, so nothing needs grafting.
         report['base_rig_has_hair_bones'] = 'J_Hair' in original_attire['rig'].data.bones
@@ -1096,12 +2318,12 @@ def run(config):
                                'excluded_donor_hair': [o.data.name for o in donor['meshes']
                                                        if donor_classes[o] == 'hair']}
         progress(.43, 'Combining clothing with the base rig')
-        bundle = mh.make_export_bundle(original_attire['rig'], original_attire['rig'], hair, clothing,
+        bundle = mh.make_export_bundle(original_attire['rig'], original_attire['rig'], hair + base_tapes, clothing,
                                        str(job['donor_attire']), name='ATTIRE_SWAP_EXPORT',
                                        donor_collection=donor['collection'])
         report['initial_export_validation'] = mh.validate_export_bundle(bundle)
         report['hair_geometry'] = []
-        for source, target in zip(hair, bundle['hair']):
+        for source, target in zip(hair + base_tapes, bundle['hair']):
             delta = max(((source.matrix_world @ a.co) - (target.matrix_world @ b.co)).length
                         for a, b in zip(source.data.vertices, target.data.vertices))
             report['hair_geometry'].append({'mesh': clean_mesh(source.data.name),
@@ -1115,7 +2337,34 @@ def run(config):
         heads = [o for o in base['meshes'] if clean_mesh(o.data.name).casefold() == 'm_head']
         if len(heads) != 1:
             raise ValueError('Expected exactly one base M_Head for the combined garment collider')
-        _fit([bodies[0], heads[0]], bundle, job['fit_clothing'], report, warnings)
+        _mark_donor_hidden(job, bundle['clothing'], report)
+        layers_before = _layer_snapshot(bundle['clothing'])
+        if job['fit_clothing']:
+            _conform_tight_garments([bodies[0], heads[0]], bundle, report, warnings)
+        _fit([bodies[0], heads[0]], bundle, job['fit_clothing'], report, warnings,
+             unfitted=job.get('unfitted_parts', ()))
+        if job['fit_clothing']:
+            report['layering'] = _keep_layers(bundle['clothing'], layers_before)
+            report['over_base_tape'] = _cover_kept_pieces(
+                bundle['clothing'], [o for o in bundle['hair'][len(hair):]
+                                     if not clean_mesh(o.data.name).startswith('S_')])
+            report['smoothed_moves'] = _smooth_moves(
+                bundle['clothing'], layers_before,
+                [(o, 8.0) for o in bundle['hair'][len(hair):]]
+                + [(o, 4.0) for o in bundle['clothing']
+                   if any(r['mesh'] == clean_mesh(o.data.name) for r in report['layering'])],
+                [bodies[0], heads[0]])
+            report['layers_relifted'] = _relift_layers(bundle['clothing'], layers_before, report['layering'])
+        for obj in bundle['meshes']:
+            flag = int(obj.mdl_properties.appearance_flag)
+            if clean_mesh(obj.data.name).casefold() in both and flag & 3:
+                obj.mdl_properties.appearance_flag = flag & ~3
+                if clean_mesh(obj.data.name) not in report['shown_in_ring_and_entrance']:
+                    report['shown_in_ring_and_entrance'].append(clean_mesh(obj.data.name))
+        report['strands_on_physics_chains'] = [
+            _rig_strands_to_chains(obj, bundle['armature'], prefix)
+            for obj in bundle['clothing'] for mesh, prefix in (job.get('strand_chains') or {}).items()
+            if clean_mesh(obj.data.name).casefold() == str(mesh).casefold()]
         attachments, report['attachments'] = _copy_attachments(donor['collection'], bundle)
         skipped = report['attachments']['skipped_missing_bones']
         if skipped:
@@ -1142,6 +2391,9 @@ def run(config):
             for group in list(obj.vertex_groups):
                 if group.name.startswith('HPL_'):
                     obj.vertex_groups.remove(group)
+        # The base hand tape was made for this hand and leaves the knuckles
+        # open: it never hides skin (hiding it opened holes at the knuckles).
+        kept_tapes = bundle['hair'][len(hair):]
         report['body_hide_masks'] = _body_hide_masks(job, base, bundle['clothing'], donor_body_counts,
                                                      warnings, fit_report=report.get('fit'))
         character = stage / 'Characters' / job['base_character'].name
@@ -1198,6 +2450,7 @@ def run(config):
                 raise RuntimeError('Cannot identify generated MTLS library')
             candidates[0].rename(target_mtls)
         report['restored_base_hair_materials'] = _restore_base_hair_materials(job, attire, report)
+        report['borrowed_base_clothing_materials'] = _borrow_base_clothing_materials(job, attire, report)
         _validate_exported_material_refs(attire, report)
         unresolved_refs = [(entry['file'], field) for entry in report['exported_materials']
                            for field, value in entry['primary_ref_resolution'].items()
@@ -1245,7 +2498,8 @@ def run(config):
         progress(.90, 'Saving review project and verification report')
         for obj in bundle['meshes']:
             obj.hide_render = clean_mesh(obj.data.name).startswith('S_') or obj.mdl_properties.appearance_flag == 129
-            obj['swap_role'] = 'Preserved base hair' if obj in bundle['hair'] else 'Donor clothing'
+            obj['swap_role'] = ('Base hand tape' if obj in kept_tapes else
+                                'Preserved base hair' if obj in bundle['hair'] else 'Donor clothing')
         for image in bpy.data.images:
             if image.source == 'FILE':
                 try:
