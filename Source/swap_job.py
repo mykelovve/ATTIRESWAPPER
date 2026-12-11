@@ -60,7 +60,13 @@ def validate_job(config: dict[str, Any]):
             'donor_character': donor, 'donor_attire': donor_attire, 'output_dir': output,
             'addon_dir': addon, 'helpers_dir': helpers, 'versions': versions,
             'fit_clothing': bool(config.get('fit_clothing', True)),
-            'repair_eyelash': bool(config.get('repair_eyelash', True))}
+            'repair_eyelash': bool(config.get('repair_eyelash', True)),
+            'use_base_hand_tape': bool(config.get('use_base_hand_tape', False)),
+            'drop_donor_parts': [str(n) for n in config.get('drop_donor_parts') or ()],
+            'ring_and_entrance_parts': [str(n) for n in config.get('ring_and_entrance_parts') or ()],
+            'keep_base_parts': [str(n) for n in config.get('keep_base_parts') or ()],
+            'unfitted_parts': [str(n) for n in config.get('unfitted_parts') or ()],
+            'strand_chains': {str(k): str(v) for k, v in (config.get('strand_chains') or {}).items()}}
 
 
 def blender_command(blender_exe, worker_script, job_path):

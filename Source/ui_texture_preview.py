@@ -227,6 +227,13 @@ def _route_hair_mask(pixels, np):
     files are never changed.
     """
     best, best_score = None, -1.0
+    green = pixels[:, :, 1]
+    # Short or sparse hair (a fringe, a beard) can cover only ~10% of its map;
+    # a crisp, mostly black-or-white green channel is still the strand mask.
+    if (float((green > 102).mean()) >= .05
+            and float(((green < 26) | (green > 229)).mean()) >= .8):
+        _diagnostics.append({"status": "hair_mask", "channel": "G"})
+        return
     for channel in (1, 0, 2):  # green first: stock maps already use it
         values = pixels[:, :, channel]
         coverage = float((values > 102).mean())
