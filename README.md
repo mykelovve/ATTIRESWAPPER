@@ -6,7 +6,7 @@ Windows attire swapping and a textured 3D model viewer for WWE 2K26.
 
 Get the Windows portable ZIP from [Releases](../../releases/latest), extract it, and run the included EXE. Python is included. Viewing models does not require Blender.
 
-Current release: **v0.5.7 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
+Current release: **v0.5.8 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
 
 ## Updates
 
@@ -26,11 +26,13 @@ Keep `.mdl` and `.mcd` filenames intact. v0.3 recognizes both formats and valida
 
 Drag to rotate, right-drag to pan, and scroll to zoom. Ring, Entrance, Standing, Arms up, Flex and Open mouth use the original Formatter viewer engine. Base, donor and result previews are available from the sidebar.
 
-## v0.5.7 skin poking through clothing, without holes
+## v0.5.8 hair shows in the viewer, smoother clothing
 
-- Body skin that pokes out through the clothing (for example a larger base body against a donor singlet's back panel) is hidden, so the fabric shows instead.
-- Every hidden point is double-checked from 49 view angles: from each angle where it can be seen, opaque fabric must lie directly behind it, nearer than any other part of the body. Otherwise it stays visible, so masks never open holes (the dark patches some swaps showed on the upper arms).
-- Check model: the hole check uses the same rule; "skin may show through" is now a note to compare in the viewer, because untouched models list some too.
+- **Viewer hair:** short hair, fringes and beards no longer vanish in the 3D viewer. Thin strands were lost when hair pictures were shrunk; they are now kept, including hair whose strands live in the red or blue channel. The hair files were never changed; only the viewer was wrong.
+- **Shirts:** a shirt can keep its smooth donor shape and only ease out, as one smooth lift, where a bigger base body comes through it. No more lumps over abs and chest.
+- **Materials:** donor clothing that ships no material of its own uses the base attire's same-named cloth material, so it no longer looks see-through in game. Donor clothing pictures stored in the donor's `BaseModel` are included.
+- **Fit:** donor singlets fit bigger bodies while tucked panels stay hidden; crumpled small pieces are refit in one smooth move; hand tapes stay on the knuckles and the base hand tape is used when both attires tape the same hands; jacket collars stay tucked under scarves and cuffs sit over the tape.
+- The v0.5.7 pre-release mask change (which showed skin through singlets) is not included; masks work as in v0.5.6.
 
 ## v0.5.6 donor attachments on missing bones
 
