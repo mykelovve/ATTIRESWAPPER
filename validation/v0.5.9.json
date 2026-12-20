@@ -1,0 +1,29 @@
+{
+  "application": "Mykelovve Attire Swapper",
+  "version": "0.5.9",
+  "base_release": "v0.5.8 portable EXE, SHA256-verified",
+  "changes": [
+    "Keep from base (Swap options, all off by default): mask, mask in ring too, wristbands + elbow pads, entrance jacket / hoodie; matching donor pieces are left out.",
+    "Donor tops that come through a kept entrance hoodie show in the ring only; a lower copy stays on in the entrance.",
+    "A base attire with no hair piece (bald) no longer stops the swap.",
+    "A kept mask reuses the base attire's own head hide-mask when it has one.",
+    "Garments keep their donor shape when the bodies match and the normal fit would bend them; tights stay under socks.",
+    "Viewer shows skin and clothing pictures for one-file .mtls material libraries.",
+    "Create attire swap and the options button are drawn at their right size from the start."
+  ],
+  "environment": "Native Windows 11, Blender 4.4.3, Python 3.14",
+  "checks": {
+    "self_test": "success, version 0.5.9",
+    "build_integrity": "repackaged from the v0.5.8 EXE; attire_swapper_gui, merge_helpers, swap_job, swap_worker and ui_texture_preview replaced; 1192 entries verified, no problems",
+    "hpl_tests": "passed",
+    "gui_workflow_tests": "22 run, OK (1 skipped)",
+    "fit_test": "passed",
+    "real_swaps": "four complete swaps (two Claudio bases with PAC's attire and kept gear, one without options, one Okada swap with default options); viewer reports no problems on any",
+    "layout": "no option is clipped at 1240x860; at the 1050x760 minimum only the footer credit is clipped"
+  },
+  "limitations": [
+    "Not tested in WWE 2K26 by Claude.",
+    "Pieces are recognised by mesh name; unusual names may be missed.",
+    "The EXE is not code-signed."
+  ]
+}

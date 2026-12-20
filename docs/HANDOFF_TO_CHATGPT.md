@@ -2,8 +2,20 @@
 
 The owner asked Claude to resume work, fix the clothing auto-fit, fix missing hair, and publish both so the in-app updater delivers them. That is done. This file says what shipped, how it was built and checked, and what is left.
 
+## v0.5.9 released (Claude, 2026-12-19): keep the base wrestler's own gear
+- [v0.5.9](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.9) is the latest release. ZIP SHA-256 `7d67cdc04adf7d47949d4a188e8a46b34774ac9d47d3415a5b76c31c72f4c52a`; source commit `7fb1dce39a4ad60ef6f1011d83f0db8f1d017fd3`.
+- **Swap options row "Keep from base"** (`KEEP_FROM_BASE` in the GUI; saved in preferences; all off by default). Job keys: `keep_base_mask`, `mask_in_ring`, `keep_base_arm_gear`, `keep_base_entrance_top`. `_keep_from_base` in `swap_worker.py` turns them into mesh names and leaves out the donor's matching pieces. Matching is by mesh name.
+- **Kept entrance hoodie over a donor singlet** (`_wear_under_base_top`): tops that come through become ring only, and a copy of the part below hem + 16 cm stays on in the entrance.
+- **Kept mask** (`_keep_mask_head_hide`): reuses the base attire's own head HPL within 3 cm of the mask. Never transfer head masks between different head topologies; that opened holes.
+- **Bald bases** no longer stop the swap; the log names head pieces that were left out.
+- **Automatic, also without options** (`_gentle_refit`, `_tights_under_socks`): when the two skins match (median under 0.7 cm) but the fit stretched an edge by more than 0.7 cm, the garment goes back to the donor shape and only eases out.
+- **Viewer:** one-file `.mtls` models fall back to the local `<material>_color.dds`.
+- **Blank buttons fixed:** Formatter's `Pill` does not draw until something configures it, so Create attire swap was a blank 378 x 265 box at launch. `_button` now configures it once.
+- Built from the v0.5.8 EXE (previous tag `v0.5.8`). Checks are in `validation/v0.5.9.json`. Not tested in game.
+- **Still open:** kneepad "shrink to fit"; in-game checks; an Auto HPL on/off switch was offered but not requested.
+
 ## v0.5.8 released (Claude, 2026-12-10): v0.5.6 masks plus fit, material and viewer-hair fixes
-- [v0.5.8](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.8) is the latest release. ZIP SHA-256 `d745a74761e7d32184138d07b2f39af9634400e7c0d2088a1f14ae10754cc184`; source commit `2e14c664c509bfbff2cbfb514bbccdae4dc13714`.
+- [v0.5.8](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.8) was the previous release. ZIP SHA-256 `d745a74761e7d32184138d07b2f39af9634400e7c0d2088a1f14ae10754cc184`; source commit `2e14c664c509bfbff2cbfb514bbccdae4dc13714`.
 - **Masks are back to v0.5.6 behaviour.** v0.5.8 = v0.5.6 + the `claude/hair-preview` work; v0.5.7's `_prune_visible_masks` change and its poke-through addition were reversed (Source/model_check.py equals v0.5.6). v0.5.7 stays a pre-release.
 - **The "hair missing in the viewer" issue is solved.** The original renderer shrinks `*_rai` hair maps with averaging, so thin strands fall below its 40% green cut-off and vanish (e.g. `bryandanielson_A0` 142 attire: 11–23% strand coverage at full size, 1–4% after shrinking). `ui_texture_preview.py` now decodes `*_rai` maps itself, point-sampled, and keeps green when it is a crisp mask even at ~10% coverage (sparse hair, beards). Hair files were never wrong.
 - **New swap behaviour** (job keys, no GUI controls yet): `unfitted_parts` keeps a garment's donor shape and only eases it out smoothly where the base body comes through (`_ease_out_shallow`); donor clothing without its own `.jmtl` borrows the base attire's same-named material when shader and both map hashes match (`_borrow_base_clothing_materials`); donor `BaseModel/Textures` clothing pictures are shipped; plus `drop_donor_parts`, `ring_and_entrance_parts`, `keep_base_parts`, `strand_chains`.
