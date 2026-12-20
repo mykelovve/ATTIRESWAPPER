@@ -6,7 +6,7 @@ Windows attire swapping and a textured 3D model viewer for WWE 2K26.
 
 Get the Windows portable ZIP from [Releases](../../releases/latest), extract it, and run the included EXE. Python is included. Viewing models does not require Blender.
 
-Current release: **v0.5.8 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
+Current release: **v0.5.9 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
 
 ## Updates
 
@@ -25,6 +25,16 @@ Keep `.mdl` and `.mcd` filenames intact. v0.3 recognizes both formats and valida
 ## Viewer
 
 Drag to rotate, right-drag to pan, and scroll to zoom. Ring, Entrance, Standing, Arms up, Flex and Open mouth use the original Formatter viewer engine. Base, donor and result previews are available from the sidebar.
+
+## v0.5.9 keep the base wrestler's own gear
+
+- **Keep from base** (under **Swap options**, all off by default): keep the base model's own **mask**, **wear the mask in the ring too**, keep its **wristbands + elbow pads**, and keep its **entrance jacket / hoodie**. The donor's matching pieces are left out. Kept pieces are not reshaped.
+- **Hoodie over a singlet:** when the donor's singlet would come through the kept hoodie, the singlet shows in the ring and only its lowest part stays on under the hoodie in the entrance.
+- **Bald wrestlers** can now be the base model. Before, the swap stopped because it found no hair.
+- **Masks:** a kept mask reuses the base attire's own head hide-mask when it has one, so ears do not poke through.
+- **Legs:** when the two bodies match, tights, socks, boots and pads keep their own shape instead of being bent by the fit, and tights stay under socks.
+- **Swap screen:** **Create attire swap** and **Swap options** draw at their right size as soon as the app opens, so the log and options fit in the window.
+- **Viewer:** models with a one-file `.mtls` material library show their skin and clothing pictures instead of gray.
 
 ## v0.5.8 hair shows in the viewer, smoother clothing
 

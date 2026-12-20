@@ -330,5 +330,46 @@ class WorkerCancellationTests(unittest.TestCase):
             self.assertIsNone(app.process)
 
 
+class KeepFromBaseTests(unittest.TestCase):
+    BASE = {"M_Mask": 129, "M_Jacket": 129, "S_Jacket": 129, "M_L_Wrist": 128, "M_R_Elbowpad": 128, "M_Tights": 128}
+    DONOR = {"M_L_Wrist": 128, "M_R_Wrist": 128, "M_U_Acce": 129, "S_U_Acce": 128, "M_Outfit": 128, "M_Tights": 128}
+
+    def choose(self, base=None, **job):
+        import swap_worker
+        warnings = []
+        return swap_worker._keep_from_base(job, self.BASE if base is None else base, self.DONOR, warnings), warnings
+
+    def test_nothing_changes_by_default(self):
+        self.assertEqual(self.choose(), ((set(), set(), set(), set()), []))
+
+    def test_all_choices_keep_base_gear_and_drop_matching_donor_gear(self):
+        (keep, drop, both, tops), warnings = self.choose(
+            keep_base_mask=True, mask_in_ring=True, keep_base_arm_gear=True, keep_base_entrance_top=True)
+        self.assertEqual(keep, {"M_Mask", "M_Jacket", "S_Jacket", "M_L_Wrist", "M_R_Elbowpad"})
+        self.assertEqual(drop, {"M_L_Wrist", "M_R_Wrist", "M_U_Acce", "S_U_Acce"})
+        self.assertEqual((both, tops, warnings), ({"M_Mask"}, {"M_Jacket"}, []))
+
+    def test_missing_base_gear_keeps_the_donor_pieces_and_says_so(self):
+        (keep, drop, both, tops), warnings = self.choose(
+            base={"M_Tights": 128}, keep_base_mask=True, mask_in_ring=True,
+            keep_base_arm_gear=True, keep_base_entrance_top=True)
+        self.assertEqual((keep, drop, both, tops), (set(), set(), set(), set()))
+        self.assertEqual(len(warnings), 3)
+
+    def test_mask_checkboxes_follow_each_other(self):
+        class Flag:
+            def __init__(self): self.value = False
+            def get(self): return self.value
+            def set(self, value): self.value = value
+        app = headless_app()
+        app.keep_base = {key: Flag() for key, _ in gui.KEEP_FROM_BASE}
+        app.keep_base["mask_in_ring"].set(True)
+        app._sync_keep_base("mask_in_ring")
+        self.assertTrue(app.keep_base["keep_base_mask"].get())
+        app.keep_base["keep_base_mask"].set(False)
+        app._sync_keep_base("keep_base_mask")
+        self.assertFalse(app.keep_base["mask_in_ring"].get())
+
+
 if __name__ == "__main__":
     unittest.main()

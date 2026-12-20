@@ -244,8 +244,8 @@ def make_export_bundle(port_armature, clothing_armature, port_hair_meshes,
     _require_object_mode()
     if not os.path.isfile(all_in_source_path):
         raise FileNotFoundError(all_in_source_path)
-    if not port_hair_meshes or not clothing_meshes:
-        raise ValueError('Both explicit source mesh lists must be nonempty')
+    if not clothing_meshes:  # a bald base brings no hair pieces
+        raise ValueError('The clothing mesh list must be nonempty')
     if set(port_hair_meshes) & set(clothing_meshes):
         raise ValueError('Port hair and clothing mesh lists overlap')
     if name in bpy.data.collections:

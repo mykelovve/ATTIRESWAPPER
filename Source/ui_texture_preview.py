@@ -21,6 +21,8 @@ import zlib
 
 MAX_RGBA_BYTES = 256 * 1024 * 1024
 MAX_PREVIEW_SIDE = 1024
+# Shader numbers the viewer uses to tell skin, eyes and lashes from clothing.
+LIBRARY_SHADERS = {'body': 25, 'head': 23, 'eye_l': 18, 'eye_r': 18, 'eyelash': 20}
 _diagnostics = []
 
 
@@ -147,6 +149,18 @@ def _install_material_relative_pictures(preview):
             required = scope.name.casefold() == 'basemodel' and key in ('body', 'head')
             event = {'kind': 'material_binding', 'model': str(model_path), 'material': name,
                      'status': 'unresolved', 'preview_only': True}
+            if material_count == 0 and texture_count == 1 and texture_dir is not None:
+                # One-file material library (2K25-style .mtls, no .jmtl files):
+                # show the color picture named after the material.
+                wanted = ('eye_color' if key in ('eye_l', 'eye_r') else key + '_color')
+                picture, count = _unique_child(texture_dir, wanted + '.dds')
+                shader = LIBRARY_SHADERS.get(key, 21)
+                if picture is not None:
+                    result[key] = {'shader': shader, 'color': None, 'variant': None, 'combo': None,
+                                   'root': None, 'tip': None, 'npc': False, 'file': str(picture), 'where': 'mod'}
+                    _diagnostics.append(dict(event, status='recovered', path=str(picture), shader=shader,
+                                             method='one-file material library with a same-named local picture'))
+                    continue
             if material_count != 1 or material_dir is None:
                 if required:
                     _diagnostics.append(dict(event, error='Local Materials folder is missing or ambiguous'))

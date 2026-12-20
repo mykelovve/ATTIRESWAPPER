@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 
 
 APP_NAME = "Mykelovve Attire Swapper"
-APP_VERSION = "0.5.8"
+APP_VERSION = "0.5.9"
 _DLL_HANDLES = []
 _PREVIEW_LOCK = threading.Lock()
 _DLL_SEARCH_LOCK = threading.Lock()
@@ -352,6 +352,13 @@ class SwapCancelled(RuntimeError):
     """A requested stop, handled without a failure dialog."""
 
 
+# Base pieces the swap can keep instead of the donor's (worker job keys).
+KEEP_FROM_BASE = (("keep_base_mask", "Mask"),
+                  ("mask_in_ring", "Wear mask in ring too"),
+                  ("keep_base_arm_gear", "Wristbands + elbow pads"),
+                  ("keep_base_entrance_top", "Entrance jacket / hoodie"))
+
+
 class AttireSwapperApp:
     def __init__(self, root):
         import tkinter as tk
@@ -382,6 +389,8 @@ class AttireSwapperApp:
         self.blender = tk.StringVar(value=self.preferences.get("blender", "") or discover_blender())
         self.fit = tk.BooleanVar(value=self.preferences.get("fit_clothing", True))
         self.repair_eyelash = tk.BooleanVar(value=self.preferences.get("repair_eyelash", True))
+        self.keep_base = {key: tk.BooleanVar(value=bool(self.preferences.get(key, False)))
+                          for key, _ in KEEP_FROM_BASE}
         self.status = tk.StringVar(value="Ready · open the included Swerve preview, or select your two models.")
         self._style()
         self._layout()
@@ -442,6 +451,9 @@ class AttireSwapperApp:
         # Formatter's Canvas buttons retain mouse behavior; also make every new
         # swap action reachable through the keyboard.
         self.tk.Canvas.configure(button, takefocus=1)
+        # A pill made without options is blank and 378 x 265 until something
+        # configures it, which pushed the log and the options off the window.
+        button.configure(state="normal")
         button.bind("<Return>", lambda _: button.invoke())
         button.bind("<space>", lambda _: button.invoke())
         self.controls.append(button)
@@ -516,7 +528,7 @@ class AttireSwapperApp:
         self.swap_button.pack(side="left")
         self.result_button = self._button(actions, "See result in 3D", self._preview_result)
         self.result_button.pack(side="left", padx=10)
-        self.repair_button = self._button(actions, "Repair options", self._toggle_repairs)
+        self.repair_button = self._button(actions, "Swap options", self._toggle_repairs)
         self.repair_button.pack(side="left")
         self.cancel_button = self._button(actions, "Cancel swap", self._cancel_swap)
         self.cancel_button.pack(side="left", padx=(10, 0))
@@ -524,9 +536,19 @@ class AttireSwapperApp:
         self.result_button.state(["disabled"])
         self.repair_options = self._card(main, padding=13)
         self.repair_options.grid(row=3, column=0, sticky="ew", pady=(0, 12))
+        keep_row = tk.Frame(self.repair_options, bg=t.PANEL)
+        keep_row.pack(fill="x")
+        self._label(keep_row, "Keep from base:", font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 14))
+        for key, text in KEEP_FROM_BASE:
+            check = ttk.Checkbutton(keep_row, text=text, variable=self.keep_base[key],
+                                    command=lambda k=key: self._sync_keep_base(k))
+            check.pack(side="left", padx=(0, 16))
+            self.controls.append(check)
+        fit_row = tk.Frame(self.repair_options, bg=t.PANEL)
+        fit_row.pack(fill="x", pady=(6, 0))
         for text, variable in (("Fit donor clothing to base (draft)", self.fit),
                                ("Repair missing eyelash texture", self.repair_eyelash)):
-            check = ttk.Checkbutton(self.repair_options, text=text, variable=variable)
+            check = ttk.Checkbutton(fit_row, text=text, variable=variable)
             check.pack(side="left", padx=(0, 20))
             self.controls.append(check)
         self.repair_options.grid_remove()
@@ -570,7 +592,7 @@ class AttireSwapperApp:
         self.check_result_button.state(["disabled"])
         self._nav_section(side, "SWAP", (("\ue768", "Create attire swap", self.swap_button, True),
                                         ("\ue8b7", "Output folder", self.output_button, False),
-                                        ("\ue90f", "Repair options", self.repair_button, False)))
+                                        ("\ue90f", "Swap options", self.repair_button, False)))
         self._nav_section(side, "3D VIEWER", (("\ue838", "Preview base", self.base_preview_button, False),
                                              ("\ue838", "Preview donor", self.donor_preview_button, False),
                                              ("\ue838", "Preview result", self.result_button, False),
@@ -655,10 +677,18 @@ class AttireSwapperApp:
         self._repairs_visible = not self._repairs_visible
         if self._repairs_visible:
             self.repair_options.grid()
-            self.repair_button.configure(text="Hide repair options")
+            self.repair_button.configure(text="Hide swap options")
         else:
             self.repair_options.grid_remove()
-            self.repair_button.configure(text="Repair options")
+            self.repair_button.configure(text="Swap options")
+
+    def _sync_keep_base(self, changed):
+        """Wearing the base mask in the ring only makes sense when it is kept."""
+        mask, ring = self.keep_base["keep_base_mask"], self.keep_base["mask_in_ring"]
+        if changed == "mask_in_ring" and ring.get():
+            mask.set(True)
+        elif changed == "keep_base_mask" and not mask.get():
+            ring.set(False)
 
     def _open_updates(self):
         """Check, download and install within the app; never open a website."""
@@ -1057,6 +1087,7 @@ class AttireSwapperApp:
                       "helpers_dir": str(resource_path("assets/helpers")),
                       "fit_clothing": self.fit.get(), "repair_eyelash": self.repair_eyelash.get(),
                       "result_path": str(result_path)}
+            config.update({key: variable.get() for key, variable in self.keep_base.items()})
             job = job_folder / "job.json"
             job.write_text(json.dumps(config, indent=2), encoding="utf-8")
         except OSError as error:
@@ -1249,7 +1280,8 @@ class AttireSwapperApp:
             _write_preferences({"base": self.base.get(), "donor": self.donor.get(), "output": self.output.get(),
                                 "base_attire": self.base_attire.get(), "donor_attire": self.donor_attire.get(),
                                 "blender": self.blender.get(), "fit_clothing": self.fit.get(),
-                                "repair_eyelash": self.repair_eyelash.get()})
+                                "repair_eyelash": self.repair_eyelash.get(),
+                                **{key: variable.get() for key, variable in self.keep_base.items()}})
         except OSError:
             pass
 

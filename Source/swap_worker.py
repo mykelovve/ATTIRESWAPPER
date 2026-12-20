@@ -1984,6 +1984,7 @@ def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
             else:
                 options = dict(clearance=.22, max_displacement=2,
                                surface_iterations=20, surface_clearance=.12)
+            saved = _positions(obj)
             before = _skin_gaps(body_parts, obj)
             start = [obj.matrix_world @ v.co for v in obj.data.vertices]
             item = fit_garments(body_parts, [obj], **options)
@@ -2007,6 +2008,10 @@ def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
                 # Every vertex stayed within the same travel limit; the ones
                 # that would need more were left for manual review.
                 status = 'applied_partial'
+                gentle = _gentle_refit(body_parts, obj, saved)
+                if gentle:
+                    fits.append(dict(mesh=name, **gentle))
+                    continue
                 folded = name.casefold()
                 if (len(obj.data.vertices) >= 1000
                         and not folded.startswith(('m_jacket', 'm_tights'))
@@ -2032,6 +2037,11 @@ def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
                     'surface points remain inside the body (deepest %.1f cm). Inspect it.'
                     % (name, options['max_displacement'], detail['unresolved_inside_vertices'],
                        detail['unresolved_surface_samples'], detail['deepest_remaining_penetration_cm']))
+            if status == 'applied':
+                gentle = _gentle_refit(body_parts, obj, saved)
+                if gentle:
+                    fits.append(dict(mesh=name, **gentle))
+                    continue
             fits.append({'mesh': name, 'status': status, 'report': item})
         except (FitLimitError, ValueError) as error:
             # The helper computes proposals atomically, so failed garments are
@@ -2216,6 +2226,263 @@ def _validate_exported_material_refs(attire, report):
     report['exported_materials'] = values
 
 
+def _is_mask(name):
+    return bool(re.match(r'^[MS]_(?:[A-Za-z]+_)?Mask(?:$|[_0-9])', name, re.IGNORECASE))
+
+
+def _is_arm_gear(name):
+    return bool(re.match(r'^[MS]_.*(?:wrist|elbow|arm_?band|forearm|arm_?sleeve)', name, re.IGNORECASE))
+
+
+def _keep_from_base(job, base_names, donor_names, warnings):
+    """Turn the owner's "keep from base" choices into exact piece names.
+
+    ``base_names`` / ``donor_names`` map clean clothing mesh names to their
+    appearance flags. Returns (base pieces to keep, donor pieces to leave out,
+    pieces to show in ring and entrance, entrance tops kept). A physics cage
+    (S_X) always follows its visible piece (M_X).
+    """
+    keep, drop, both, tops = set(), set(), set(), set()
+    if job.get('keep_base_mask'):
+        masks = {n for n in base_names if _is_mask(n)}
+        if masks:
+            keep |= masks
+            drop |= {n for n in donor_names if _is_mask(n)}
+            if job.get('mask_in_ring'):
+                both |= masks
+        else:
+            warnings.append('The base attire has no mask to keep.')
+    if job.get('keep_base_arm_gear'):
+        gear = {n for n in base_names if _is_arm_gear(n)}
+        if gear:
+            keep |= gear
+            drop |= {n for n in donor_names if _is_arm_gear(n)}
+        else:
+            warnings.append("The base attire has no wristbands or elbow pads to keep; the donor's are used.")
+    if job.get('keep_base_entrance_top'):
+        tops = {n for n, flag in base_names.items()
+                if flag & 1 and n.upper().startswith('M_') and not _is_mask(n) and not _is_arm_gear(n)}
+        if tops:
+            keep |= tops
+            drop |= {n for n, flag in donor_names.items() if flag & 1 and not _is_mask(n)}
+        else:
+            warnings.append('The base attire has no entrance jacket or hoodie to keep.')
+    keep |= {n for n in base_names if n.upper().startswith('S_') and 'M_' + n[2:] in keep}
+    drop |= {n for n in donor_names if n.upper().startswith('S_') and 'M_' + n[2:] in drop}
+    return keep, drop, both, tops
+
+
+def _keep_mask_head_hide(job, base, masks, warnings):
+    """Hide the head under a kept base mask with the base attire's own mask data.
+
+    The mask and the head are both unchanged, so the points the base attire
+    hides under it (ears, scalp) are still right. Points further than 3 cm from
+    the mask belong to something else (a hood) and are left visible.
+    """
+    from mathutils.bvhtree import BVHTree
+    from WWE2K_MDL.Serialize.hpl_roundtrip import extract_hpl_from_mcd, apply_hpl_to_basemodel
+    hpl = extract_hpl_from_mcd(str(job['base_attire']))
+    if not hpl or len(hpl) <= 32:
+        return {'applied': False, 'reason': 'The base attire has no body hide-mask data'}
+    names = ('HPL_Ring', 'HPL_Entrance')
+    bodies = [o for o in base['meshes'] if clean_mesh(o.data.name).casefold() in ('m_body', 'm_head')]
+
+    def read(obj, name):
+        group = obj.vertex_groups.get(name)
+        return {v.index: g.weight for v in obj.data.vertices for g in v.groups
+                if group and g.group == group.index and g.weight > 0}
+
+    def clear():
+        for obj in bodies:
+            for group in list(obj.vertex_groups):
+                if group.name.startswith('HPL_'):
+                    obj.vertex_groups.remove(group)
+
+    saved = {(o, n): read(o, n) for o in bodies for n in names}
+    clear()
+    ok, message = apply_hpl_to_basemodel(hpl)
+    own = {(o, n): read(o, n) for o in bodies for n in names} if ok else {}
+    clear()
+    verts, polygons = [], []
+    for mask in masks:
+        offset = len(verts)
+        verts.extend(mask.matrix_world @ v.co for v in mask.data.vertices)
+        polygons.extend([offset + i for i in p.vertices] for p in mask.data.polygons)
+    tree = BVHTree.FromPolygons(verts, polygons)
+    in_ring = all(not int(m.mdl_properties.appearance_flag) & 1 for m in masks)
+    counts = {}
+    for (obj, name), weights in saved.items():
+        weights = dict(weights)
+        if clean_mesh(obj.data.name).casefold() == 'm_head':
+            source = dict(own.get((obj, name), {}))
+            if name == 'HPL_Ring' and in_ring:
+                source.update(own.get((obj, 'HPL_Entrance'), {}))
+            added = {i: w for i, w in source.items()
+                     if tree.find_nearest(obj.matrix_world @ obj.data.vertices[i].co, 3.0)[0] is not None}
+            counts[name] = len(added)
+            weights.update(added)
+        if weights:
+            group = obj.vertex_groups.new(name=name)
+            for index, weight in weights.items():
+                group.add([index], weight, 'REPLACE')
+    if not ok:
+        warnings.append('The base mask could not reuse its own head hide-mask: %s' % message)
+    return {'applied': bool(ok), 'message': message, 'head_points': counts}
+
+
+def _wear_under_base_top(bundle, tops, report, *, overlap=16.0, min_faces=15):
+    """Keep donor tops from coming through a kept base entrance hoodie.
+
+    The hoodie was made for the base's bare chest. A donor singlet that comes
+    through it is shown only in the ring; in the entrance a copy of just its
+    lowest part (below ``overlap`` cm above the hoodie's hem) stays on, so
+    low-cut tights leave no skin showing. Neither piece is bent.
+    """
+    import bmesh
+    from mathutils.bvhtree import BVHTree
+    verts, polygons = [], []
+    for top in tops:
+        offset = len(verts)
+        verts.extend(top.matrix_world @ v.co for v in top.data.vertices)
+        polygons.extend([offset + i for i in p.vertices] for p in top.data.polygons)
+    if not polygons:
+        return
+    tree = BVHTree.FromPolygons(verts, polygons)
+    hem, high = min(v.z for v in verts), max(v.z for v in verts)
+    results = []
+    for obj in list(bundle['clothing']):
+        name = clean_mesh(obj.data.name)
+        flag = int(obj.mdl_properties.appearance_flag)
+        if name.startswith('S_') or flag & 3:
+            continue
+        rotation = obj.matrix_world.to_3x3()
+        through = 0
+        for polygon in obj.data.polygons:
+            center = obj.matrix_world @ polygon.center
+            if not hem + 1 < center.z < high:
+                continue
+            normal = (rotation @ polygon.normal).normalized()
+            if tree.ray_cast(center + normal * .01, normal, 12.0)[0] is not None:
+                continue
+            if tree.ray_cast(center - normal * .01, -normal, 4.0)[0] is not None:
+                through += 1
+        if through < min_faces:
+            continue
+        item = {'mesh': name, 'faces_through_top': through, 'shown': 'ring only'}
+        # Alternate states (straps down, flag 256) never need the lower copy.
+        if not flag & 256 and not obj.data.shape_keys:
+            lower = obj.copy()
+            lower.data = obj.data.copy()
+            lower.name = obj.name + '.low'
+            lower.data.name = name + '_Lower'
+            for collection in obj.users_collection:
+                collection.objects.link(lower)
+            for holder in (lower, lower.data):
+                for key in ('vcmodel_vertex_remap', 'VC_TBN_HASH'):
+                    if key in holder:
+                        del holder[key]
+            mesh = bmesh.new()
+            mesh.from_mesh(lower.data)
+            above = [f for f in mesh.faces
+                     if min((lower.matrix_world @ v.co).z for v in f.verts) > hem + overlap]
+            bmesh.ops.delete(mesh, geom=above, context='FACES')
+            mesh.to_mesh(lower.data)
+            mesh.free()
+            if lower.data.polygons:
+                lower.mdl_properties.appearance_flag = flag | 1
+                bundle['clothing'].append(lower)
+                if lower not in bundle['meshes']:
+                    bundle['meshes'].append(lower)
+                item['entrance_lower_vertices'] = len(lower.data.vertices)
+            else:
+                import bpy
+                bpy.data.objects.remove(lower, do_unlink=True)
+        obj.mdl_properties.appearance_flag = flag | 2
+        results.append(item)
+    report['worn_under_base_top'] = results
+
+
+def _positions(obj):
+    blocks = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    return [v.co.copy() for v in obj.data.vertices], [[p.co.copy() for p in k.data] for k in blocks]
+
+
+def _restore_positions(obj, saved):
+    for vertex, old in zip(obj.data.vertices, saved[0]):
+        vertex.co = old
+    for block, points in zip(obj.data.shape_keys.key_blocks if obj.data.shape_keys else (), saved[1]):
+        for point, old in zip(block.data, points):
+            point.co = old
+    obj.data.update()
+
+
+def _gentle_refit(body_parts, obj, saved, *, alike=.7, stretch=.7):
+    """Undo a fit that bent a garment although both bodies are nearly the same.
+
+    Boot tops, tucked tights and kneepads already sit right when the donor and
+    base skins match there (median distance within ``alike`` cm). A per-point
+    fit that still stretches an edge by more than ``stretch`` cm is damage (a
+    bulging ankle): go back to the donor shape and only ease skin out.
+    """
+    name = clean_mesh(obj.data.name).casefold()
+    tree = _DONOR_TREE.get('tree')
+    if tree is None or any(k in name for k in ('wrist', 'tape', 'hand', 'glove')):
+        return None
+    final = [obj.matrix_world @ v.co for v in obj.data.vertices]
+    start = [obj.matrix_world @ co for co in saved[0]]
+    worst = max((abs((final[a] - final[b]).length - (start[a] - start[b]).length)
+                 for a, b in (e.vertices for e in obj.data.edges)), default=0.0)
+    if worst <= stretch:
+        return None
+    fitted = _positions(obj)
+    _restore_positions(obj, saved)
+    differences = []
+    _skin_gaps(body_parts, obj)  # makes sure the base skin tree is this body's
+    for point in start:
+        skin = _SKIN_TREE['tree'].find_nearest(point)[0]
+        other = tree.find_nearest(skin)[0] if skin is not None else None
+        if other is not None:
+            differences.append((skin - other).length)
+    differences.sort()
+    median = differences[len(differences) // 2] if differences else 1e9
+    if median > alike:
+        _restore_positions(obj, fitted)
+        print('Kept the fitted shape of %s: bodies differ by %.2f cm there, stretch %.2f cm' % (name, median, worst))
+        return None
+    eased = _ease_out_shallow(body_parts, obj)
+    eased.update(status='eased_matching_bodies', undone_edge_stretch_cm=round(worst, 2),
+                 median_body_difference_cm=round(median, 2))
+    return eased
+
+
+def _tights_under_socks(clothing, before, report):
+    """Where socks or boots cover gently fitted tights, keep the donor's own spacing."""
+    eased = {r['mesh'] for r in (report.get('fit') or {}).get('objects', [])
+             if r.get('status') == 'eased_matching_bodies'}
+    covers = [o for o in clothing if re.match(r'^M_.*(?:sock|shoe|boot)', clean_mesh(o.data.name), re.IGNORECASE)]
+    if not covers:
+        return
+    top = max((o.matrix_world @ v.co).z for o in covers for v in o.data.vertices)
+    done = []
+    for obj in clothing:
+        name = clean_mesh(obj.data.name)
+        if name not in eased or not re.match(r'^M_.*(?:tights|pants)', name, re.IGNORECASE) or obj.name not in before:
+            continue
+        inverse, count = obj.matrix_world.inverted(), 0
+        blocks = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+        for vertex, old in zip(obj.data.vertices, before[obj.name]):
+            back = max(0.0, min(1.0, (top - 1.1 - old.z) / 3.0))
+            if back:
+                move = (inverse @ old - vertex.co) * back
+                vertex.co = vertex.co + move
+                for block in blocks:
+                    block.data[vertex.index].co = block.data[vertex.index].co + move
+                count += 1
+        obj.data.update()
+        done.append({'mesh': name, 'vertices': count, 'below_cm': round(top - 1.1, 1)})
+    report['tights_under_socks'] = done
+
+
 def run(config):
     import bpy
     progress(.01, 'Checking source models')
@@ -2252,8 +2519,12 @@ def run(config):
         clothing = [o for o in donor['meshes'] if donor_classes[o] == 'clothing']
         # Owner's per-piece choices: leave a donor piece out, or show an
         # entrance-only / ring-only piece in both modes.
-        drop = {str(n).casefold() for n in job.get('drop_donor_parts', ())}
-        both = {str(n).casefold() for n in job.get('ring_and_entrance_parts', ())}
+        flag_of = lambda o: int(o.mdl_properties.appearance_flag)
+        wanted, unwanted, shown, top_names = _keep_from_base(
+            job, {clean_mesh(o.data.name): flag_of(o) for o in original_attire['meshes'] if base_classes[o] == 'clothing'},
+            {clean_mesh(o.data.name): flag_of(o) for o in clothing}, warnings)
+        drop = {str(n).casefold() for n in job.get('drop_donor_parts', ())} | {n.casefold() for n in unwanted}
+        both = {str(n).casefold() for n in job.get('ring_and_entrance_parts', ())} | {n.casefold() for n in shown}
         report['dropped_donor_parts'] = [clean_mesh(o.data.name) for o in clothing
                                          if clean_mesh(o.data.name).casefold() in drop]
         clothing = [o for o in clothing if clean_mesh(o.data.name).casefold() not in drop]
@@ -2263,8 +2534,6 @@ def run(config):
             if clean_mesh(o.data.name).casefold() in both and flag & 3:
                 o.mdl_properties.appearance_flag = flag & ~3
                 report['shown_in_ring_and_entrance'].append(clean_mesh(o.data.name))
-        if not hair:
-            raise ValueError('No base hair/scalp/beard was confidently identified; choose a supported base attire')
         if not clothing:
             raise ValueError('No donor clothing was identified')
         # Hand tape: the base model's own tape is made for these hands, so it
@@ -2288,11 +2557,18 @@ def run(config):
                                    'base_sides': sorted(base_sides), 'donor_sides': sorted(donor_sides)}
         # Owner's choice: keep some base pieces (e.g. boots with their fringe
         # and physics cage) exactly as they are on the base attire.
-        keep_names = {str(n).casefold() for n in job.get('keep_base_parts', ())}
+        keep_names = {str(n).casefold() for n in job.get('keep_base_parts', ())} | {n.casefold() for n in wanted}
         kept_base = [o for o in original_attire['meshes'] if o not in hair and o not in base_tapes
                      and clean_mesh(o.data.name).casefold() in keep_names]
         report['kept_base_parts'] = [clean_mesh(o.data.name) for o in kept_base]
         base_tapes = base_tapes + kept_base
+        if not hair:
+            # Bald, or the hair is painted on the head picture: both stay with
+            # the untouched BaseModel. Name head pieces so none vanish silently.
+            left = sorted({clean_mesh(o.data.name) for o in original_attire['meshes'] if o not in base_tapes
+                           and o.data.vertices and min((o.matrix_world @ v.co).z for v in o.data.vertices) > 165})
+            warnings.append('The base attire has no hair or beard piece (bald or painted on), so none was added.'
+                            + (' Head pieces left out: %s.' % ', '.join(left) if left else ''))
         # Some characters (short or painted-on hair) have no J_Hair bones. The
         # export rig is a copy of the base attire rig, so nothing needs grafting.
         report['base_rig_has_hair_bones'] = 'J_Hair' in original_attire['rig'].data.bones
@@ -2330,20 +2606,27 @@ def run(config):
             report['layering'] = _keep_layers(bundle['clothing'], layers_before)
             report['over_base_tape'] = _cover_kept_pieces(
                 bundle['clothing'], [o for o in bundle['hair'][len(hair):]
-                                     if not clean_mesh(o.data.name).startswith('S_')])
+                                     if not clean_mesh(o.data.name).startswith('S_')
+                                     and not flag_of(o) & 1 and not _is_mask(clean_mesh(o.data.name))])
             report['smoothed_moves'] = _smooth_moves(
                 bundle['clothing'], layers_before,
-                [(o, 8.0) for o in bundle['hair'][len(hair):]]
+                [(o, 8.0) for o in bundle['hair'][len(hair):] if not flag_of(o) & 1]
                 + [(o, 4.0) for o in bundle['clothing']
                    if any(r['mesh'] == clean_mesh(o.data.name) for r in report['layering'])],
                 [bodies[0], heads[0]])
             report['layers_relifted'] = _relift_layers(bundle['clothing'], layers_before, report['layering'])
+        if job['fit_clothing']:
+            _tights_under_socks(bundle['clothing'], layers_before, report)
         for obj in bundle['meshes']:
             flag = int(obj.mdl_properties.appearance_flag)
             if clean_mesh(obj.data.name).casefold() in both and flag & 3:
                 obj.mdl_properties.appearance_flag = flag & ~3
                 if clean_mesh(obj.data.name) not in report['shown_in_ring_and_entrance']:
                     report['shown_in_ring_and_entrance'].append(clean_mesh(obj.data.name))
+        top_names = {n.casefold() for n in top_names}
+        base_tops = [o for o in bundle['hair'][len(hair):] if clean_mesh(o.data.name).casefold() in top_names]
+        if base_tops:
+            _wear_under_base_top(bundle, base_tops, report)
         report['strands_on_physics_chains'] = [
             _rig_strands_to_chains(obj, bundle['armature'], prefix)
             for obj in bundle['clothing'] for mesh, prefix in (job.get('strand_chains') or {}).items()
@@ -2379,6 +2662,10 @@ def run(config):
         kept_tapes = bundle['hair'][len(hair):]
         report['body_hide_masks'] = _body_hide_masks(job, base, bundle['clothing'], donor_body_counts,
                                                      warnings, fit_report=report.get('fit'))
+        base_masks = [o for o in kept_tapes if _is_mask(clean_mesh(o.data.name))
+                      and not clean_mesh(o.data.name).startswith('S_')]
+        if base_masks:
+            report['kept_mask_head_hide'] = _keep_mask_head_hide(job, base, base_masks, warnings)
         character = stage / 'Characters' / job['base_character'].name
         attire = character / job['base_attire'].parent.name
         attire.mkdir(parents=True)

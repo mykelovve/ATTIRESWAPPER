@@ -65,6 +65,10 @@ def validate_job(config: dict[str, Any]):
             'drop_donor_parts': [str(n) for n in config.get('drop_donor_parts') or ()],
             'ring_and_entrance_parts': [str(n) for n in config.get('ring_and_entrance_parts') or ()],
             'keep_base_parts': [str(n) for n in config.get('keep_base_parts') or ()],
+            'keep_base_mask': bool(config.get('keep_base_mask', False)),
+            'mask_in_ring': bool(config.get('mask_in_ring', False)),
+            'keep_base_arm_gear': bool(config.get('keep_base_arm_gear', False)),
+            'keep_base_entrance_top': bool(config.get('keep_base_entrance_top', False)),
             'unfitted_parts': [str(n) for n in config.get('unfitted_parts') or ()],
             'strand_chains': {str(k): str(v) for k, v in (config.get('strand_chains') or {}).items()}}
 
