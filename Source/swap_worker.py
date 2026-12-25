@@ -2226,47 +2226,87 @@ def _validate_exported_material_refs(attire, report):
     report['exported_materials'] = values
 
 
-def _is_mask(name):
-    return bool(re.match(r'^[MS]_(?:[A-Za-z]+_)?Mask(?:$|[_0-9])', name, re.IGNORECASE))
+# Piece names seen in owners' models: M_Mask, M_mask, M_Mask_Entrance,
+# M_Undermask; M_L_Wrist, M_Rwrist, M_R_Wristband, M_l_elbow, M_L_A_Acce (2K's
+# arm accessory). A mask saved as a head accessory (M_H_Acce) is only
+# recognisable by its material name, so material names are checked too.
+_MASK_PIECE = re.compile(r'^[MS]_(?:[A-Za-z]+_)?(?:under)?mask(?:$|[_0-9])', re.IGNORECASE)
+_MASK_MATERIAL = re.compile(r'(?:^|_)(?:under)?mask(?:$|[_0-9])', re.IGNORECASE)
+_ARM_PIECE = re.compile(r'^[MS]_(?:.*(?:wrist|elbow|arm_?band|forearm|arm_?sleeve)|[LR]_A_Acce(?:$|[_0-9]))', re.IGNORECASE)
+_ARM_MATERIAL = re.compile(r'(?:wrist|elbow|arm_?band|forearm|arm_?sleeve|(?:^|_)[LR]_A_Acce(?:$|[_0-9]))', re.IGNORECASE)
 
 
-def _is_arm_gear(name):
-    return bool(re.match(r'^[MS]_.*(?:wrist|elbow|arm_?band|forearm|arm_?sleeve)', name, re.IGNORECASE))
+def _materials_of(obj):
+    return [clean_mesh(m.name) for m in obj.data.materials if m is not None]
+
+
+def _is_mask(name, materials=()):
+    return bool(_MASK_PIECE.match(name) or (name.upper().startswith('M_')
+                and any(_MASK_MATERIAL.search(m) for m in materials)))
+
+
+def _is_arm_gear(name, materials=()):
+    return bool(_ARM_PIECE.match(name) or (name.upper().startswith('M_')
+                and any(_ARM_MATERIAL.search(m) for m in materials)))
+
+
+def _obj_is_mask(obj):
+    return _is_mask(clean_mesh(obj.data.name), _materials_of(obj))
+
+
+def _piece(value):
+    """A piece map value: an appearance flag, or (flag, material names)."""
+    return (int(value), ()) if isinstance(value, int) else (int(value[0]), tuple(value[1]))
+
+
+def _pieces_text(pieces):
+    shown = []
+    for name in sorted(pieces):
+        if name.upper().startswith('M_'):
+            materials = _piece(pieces[name])[1]
+            shown.append(name + (' [material %s]' % ', '.join(materials) if materials else ''))
+    return ' (its pieces: %s)' % '; '.join(shown) if shown else ' (it has no clothing pieces)'
 
 
 def _keep_from_base(job, base_names, donor_names, warnings):
     """Turn the owner's "keep from base" choices into exact piece names.
 
     ``base_names`` / ``donor_names`` map clean clothing mesh names to their
-    appearance flags. Returns (base pieces to keep, donor pieces to leave out,
+    appearance flag, or to (flag, material names). Mesh and material names are
+    both checked before a piece is reported missing. Returns (base pieces to keep, donor pieces to leave out,
     pieces to show in ring and entrance, entrance tops kept). A physics cage
     (S_X) always follows its visible piece (M_X).
     """
     keep, drop, both, tops = set(), set(), set(), set()
+    base = {n: _piece(v) for n, v in base_names.items()}
+    donor = {n: _piece(v) for n, v in donor_names.items()}
+    mask = lambda pieces, n: _is_mask(n, pieces[n][1])
+    arm = lambda pieces, n: _is_arm_gear(n, pieces[n][1])
     if job.get('keep_base_mask'):
-        masks = {n for n in base_names if _is_mask(n)}
+        masks = {n for n in base if mask(base, n)}
         if masks:
             keep |= masks
-            drop |= {n for n in donor_names if _is_mask(n)}
+            drop |= {n for n in donor if mask(donor, n)}
             if job.get('mask_in_ring'):
                 both |= masks
         else:
-            warnings.append('The base attire has no mask to keep.')
+            warnings.append('The base attire has no mask to keep' + _pieces_text(base_names) + '.')
     if job.get('keep_base_arm_gear'):
-        gear = {n for n in base_names if _is_arm_gear(n)}
+        gear = {n for n in base if arm(base, n)}
         if gear:
             keep |= gear
-            drop |= {n for n in donor_names if _is_arm_gear(n)}
+            drop |= {n for n in donor if arm(donor, n)}
         else:
-            warnings.append("The base attire has no wristbands or elbow pads to keep; the donor's are used.")
+            warnings.append("The base attire has no wristbands or elbow pads to keep; the donor's are used"
+                            + _pieces_text(base_names) + '.')
     if job.get('keep_base_entrance_top'):
-        tops = {n for n, flag in base_names.items()
-                if flag & 1 and n.upper().startswith('M_') and not _is_mask(n) and not _is_arm_gear(n)}
+        tops = {n for n, (flag, _) in base.items()
+                if flag & 1 and n.upper().startswith('M_') and not mask(base, n) and not arm(base, n)}
         if tops:
             keep |= tops
-            drop |= {n for n, flag in donor_names.items() if flag & 1 and not _is_mask(n)}
+            drop |= {n for n, (flag, _) in donor.items() if flag & 1 and not mask(donor, n)}
         else:
-            warnings.append('The base attire has no entrance jacket or hoodie to keep.')
+            warnings.append('The base attire has no entrance jacket or hoodie to keep' + _pieces_text(base_names) + '.')
     keep |= {n for n in base_names if n.upper().startswith('S_') and 'M_' + n[2:] in keep}
     drop |= {n for n in donor_names if n.upper().startswith('S_') and 'M_' + n[2:] in drop}
     return keep, drop, both, tops
@@ -2521,8 +2561,9 @@ def run(config):
         # entrance-only / ring-only piece in both modes.
         flag_of = lambda o: int(o.mdl_properties.appearance_flag)
         wanted, unwanted, shown, top_names = _keep_from_base(
-            job, {clean_mesh(o.data.name): flag_of(o) for o in original_attire['meshes'] if base_classes[o] == 'clothing'},
-            {clean_mesh(o.data.name): flag_of(o) for o in clothing}, warnings)
+            job, {clean_mesh(o.data.name): (flag_of(o), _materials_of(o))
+                  for o in original_attire['meshes'] if base_classes[o] == 'clothing'},
+            {clean_mesh(o.data.name): (flag_of(o), _materials_of(o)) for o in clothing}, warnings)
         drop = {str(n).casefold() for n in job.get('drop_donor_parts', ())} | {n.casefold() for n in unwanted}
         both = {str(n).casefold() for n in job.get('ring_and_entrance_parts', ())} | {n.casefold() for n in shown}
         report['dropped_donor_parts'] = [clean_mesh(o.data.name) for o in clothing
@@ -2607,7 +2648,7 @@ def run(config):
             report['over_base_tape'] = _cover_kept_pieces(
                 bundle['clothing'], [o for o in bundle['hair'][len(hair):]
                                      if not clean_mesh(o.data.name).startswith('S_')
-                                     and not flag_of(o) & 1 and not _is_mask(clean_mesh(o.data.name))])
+                                     and not flag_of(o) & 1 and not _obj_is_mask(o)])
             report['smoothed_moves'] = _smooth_moves(
                 bundle['clothing'], layers_before,
                 [(o, 8.0) for o in bundle['hair'][len(hair):] if not flag_of(o) & 1]
@@ -2662,7 +2703,7 @@ def run(config):
         kept_tapes = bundle['hair'][len(hair):]
         report['body_hide_masks'] = _body_hide_masks(job, base, bundle['clothing'], donor_body_counts,
                                                      warnings, fit_report=report.get('fit'))
-        base_masks = [o for o in kept_tapes if _is_mask(clean_mesh(o.data.name))
+        base_masks = [o for o in kept_tapes if _obj_is_mask(o)
                       and not clean_mesh(o.data.name).startswith('S_')]
         if base_masks:
             report['kept_mask_head_hide'] = _keep_mask_head_hide(job, base, base_masks, warnings)

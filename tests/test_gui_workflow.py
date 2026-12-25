@@ -355,6 +355,24 @@ class KeepFromBaseTests(unittest.TestCase):
             keep_base_arm_gear=True, keep_base_entrance_top=True)
         self.assertEqual((keep, drop, both, tops), (set(), set(), set(), set()))
         self.assertEqual(len(warnings), 3)
+        self.assertTrue(all("its pieces: M_Tights" in w for w in warnings))
+
+    def test_other_mask_and_arm_gear_names_are_found(self):
+        base = {"M_Undermask": 129, "M_L_A_Acce": 128, "M_R_A_Acce1": 128, "M_Tights": 128}
+        (keep, *_), warnings = self.choose(base=base, keep_base_mask=True, keep_base_arm_gear=True)
+        self.assertEqual(keep, {"M_Undermask", "M_L_A_Acce", "M_R_A_Acce1"})
+        self.assertEqual(warnings, [])
+
+    def test_material_names_are_checked_before_saying_missing(self):
+        base = {"M_H_Acce": (129, ["mask"]), "M_U_Acce": (128, ["l_wristband"]),
+                "M_Glasses": (128, ["glasses"]), "M_Tights": (128, ["tights"])}
+        (keep, *_), warnings = self.choose(base=base, keep_base_mask=True, keep_base_arm_gear=True)
+        self.assertEqual(keep, {"M_H_Acce", "M_U_Acce"})
+        self.assertEqual(warnings, [])
+
+    def test_missing_piece_warning_lists_materials(self):
+        _, warnings = self.choose(base={"M_H_Acce": (129, ["head_acce"])}, keep_base_mask=True)
+        self.assertEqual(warnings, ["The base attire has no mask to keep (its pieces: M_H_Acce [material head_acce])."])
 
     def test_mask_checkboxes_follow_each_other(self):
         class Flag:

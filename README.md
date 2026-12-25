@@ -6,7 +6,7 @@ Windows attire swapping and a textured 3D model viewer for WWE 2K26.
 
 Get the Windows portable ZIP from [Releases](../../releases/latest), extract it, and run the included EXE. Python is included. Viewing models does not require Blender.
 
-Current release: **v0.5.9 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
+Current release: **v0.5.10 Preview**. v0.4 and later install it from **Update app**. Install this ZIP once by hand if you have v0.3 or earlier; those versions cannot install updates themselves.
 
 ## Updates
 
@@ -25,6 +25,11 @@ Keep `.mdl` and `.mcd` filenames intact. v0.3 recognizes both formats and valida
 ## Viewer
 
 Drag to rotate, right-drag to pan, and scroll to zoom. Ring, Entrance, Standing, Arms up, Flex and Open mouth use the original Formatter viewer engine. Base, donor and result previews are available from the sidebar.
+
+## v0.5.10 keep-from-base finds more pieces
+
+- **Keep from base** now checks each piece's name and its material names before saying a piece is missing. It also finds masks named `M_Undermask`, masks saved as head accessories whose material is called mask, and 2K arm accessories (`M_L_A_Acce`, `M_R_A_Acce`) as elbow pads or armbands.
+- When a piece still is not found, the swap log lists the base attire's pieces and their materials, so you can see what it has.
 
 ## v0.5.9 keep the base wrestler's own gear
 
