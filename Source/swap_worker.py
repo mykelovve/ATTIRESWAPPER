@@ -669,6 +669,46 @@ def _mask_material_reason(material, image_cache):
 
 
 
+def _cut_out_alpha(material, cache):
+    """Return the colour picture's alpha when it cuts holes in the cloth.
+
+    Some garments carry whole sleeves or panels that the game never shows:
+    the colour picture is clear there (Kyle Fletcher's jacket is a vest cut
+    from a long-sleeved mesh). Only a picture whose alpha is almost all fully
+    clear or fully solid counts, so a soft alpha used for something else
+    never removes cloth. Returns (alpha rows, width, height) or None.
+    """
+    if material is None or not material.use_nodes or material.node_tree is None:
+        return None
+    key = material.as_pointer()
+    if key in cache:
+        return cache[key]
+    cache[key] = None
+    shaders = [n for n in material.node_tree.nodes if n.type == 'BSDF_PRINCIPLED']
+    color = shaders[0].inputs.get('Base Color') if len(shaders) == 1 else None
+    if color is None or len(color.links) != 1 or color.links[0].from_node.type != 'TEX_IMAGE':
+        return None
+    image = color.links[0].from_node.image
+    if image is None or image.channels != 4 or image.alpha_mode == 'NONE':
+        return None
+    import numpy as np
+    width, height = image.size
+    if not width or not height or width * height * 4 > 64 * 1024 * 1024:
+        return None
+    pixels = np.empty(width * height * 4, dtype=np.float32)
+    try:
+        image.pixels.foreach_get(pixels)  # reading loads a picture not yet in memory
+    except (RuntimeError, ValueError):
+        return None
+    alpha = pixels[3::4].reshape(height, width)
+    clear = float((alpha < .5).mean())
+    soft = float(((alpha > 16 / 255) & (alpha < 239 / 255)).mean())
+    if clear < .01 or soft > .05:
+        return None
+    cache[key] = (alpha, width, height)
+    return cache[key]
+
+
 def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
                   interior_meshes=(), diagnostics=None, _trees_out=None):
     """Hide base body vertices that the donor clothing covers, per ring/entrance.
@@ -687,7 +727,7 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
                        limits=['Finite face probes do not prove every pixel or animated pose.',
                                'Transparent or unverified opacity faces do not hide skin.'])
     interior_meshes = {str(name).casefold() for name in interior_meshes}
-    image_cache, material_cache = {}, {}
+    image_cache, material_cache, cutout_cache = {}, {}, {}
     sets = {'HPL_Ring': [], 'HPL_Entrance': []}
     for obj in clothing:
         name = clean_mesh(obj.data.name)
@@ -704,6 +744,7 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
             # still under the skin, and that skin must stay to hide them.
             hidden_by_design = hidden_by_design | _UNDER_SHOWN_SKIN.get(obj.name, set())
         obj.data.calc_loop_triangles()
+        uv_layer = obj.data.uv_layers.active
         for triangle in obj.data.loop_triangles:
             if hidden_by_design and any(v in hidden_by_design for v in triangle.vertices):
                 skipped['hidden_inside_donor_body'] = skipped.get('hidden_inside_donor_body', 0) + 1
@@ -714,6 +755,15 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
             if key not in material_cache:
                 material_cache[key] = _mask_material_reason(material, image_cache)
             reason = material_cache[key]
+            cut = None if reason or uv_layer is None else _cut_out_alpha(material, cutout_cache)
+            if cut is not None:
+                alpha, width, height = cut
+                corners = [uv_layer.data[loop].uv for loop in triangle.loops]
+                points = corners + [sum(corners, corners[0] * 0) / 3]
+                seen = sum(float(alpha[min(int((uv.y % 1) * height), height - 1),
+                                       min(int((uv.x % 1) * width), width - 1)]) for uv in points)
+                if seen / len(points) < .5:
+                    reason = 'cut_out_by_picture'
             if reason:
                 skipped[reason] = skipped.get(reason, 0) + 1
             else:
@@ -988,7 +1038,8 @@ def _body_hide_masks(job, base, clothing, donor_counts, warnings, *, fit_report=
         if any(v['uncovered_authored_vertices_removed'] for v in validation):
             warnings.append('Authored body masks were trimmed where the fitted clothing '
                             'does not safely cover the skin.')
-    skipped = sum(item['triangles'] for item in diagnostics['skipped_material_faces'])
+    skipped = sum(item['triangles'] for item in diagnostics['skipped_material_faces']
+                  if item['reason'] != 'cut_out_by_picture')
     if skipped:
         warnings.append('Body masking skipped %d clothing triangles with transparent or '
                         'unverified opacity; inspect those garments.' % skipped)
