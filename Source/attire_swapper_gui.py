@@ -143,7 +143,7 @@ def _load_renderer():
 def build_preview(character: str, attire: str, destination: Path | None = None) -> dict:
     """Read models with the original formatter renderer; never convert inputs."""
     with _PREVIEW_LOCK:
-        from ui_texture_preview import reset_diagnostics, inspect_preview, annotate_failures
+        from ui_texture_preview import reset_diagnostics, inspect_preview, annotate_failures, restyle_page, fix_solid_see_through
         renderer = _load_renderer()
         reset_diagnostics()
         with preview_layout(character, attire) as (preview_root, preview_attire):
@@ -153,7 +153,9 @@ def build_preview(character: str, attire: str, destination: Path | None = None) 
             raise RuntimeError("The preview engine did not produce an HTML page.")
         picture_report = inspect_preview(page)
         annotate_failures(page, picture_report)
-        result = dict(result, texture_validation=picture_report)
+        restyle_page(page)
+        solid = fix_solid_see_through(page)
+        result = dict(result, texture_validation=picture_report, solid_see_through=solid)
         if destination is not None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(page, destination)

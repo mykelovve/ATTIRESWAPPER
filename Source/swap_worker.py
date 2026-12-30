@@ -99,12 +99,213 @@ def _repair_missing_eyelash(base_directory, character_name, enabled=True):
              'texture_sha256': sha256(texture), 'shader_byte': 0x14}]
 
 
+def _old_attire_paint_plan(body, old_clothing, new_clothing, *, reach=3.0, touch=.6):
+    """Where the base body skin may carry paint left for the old attire.
+
+    Some bases have their old trunks painted onto the body picture (black
+    under black trunks). When the new attire sits lower or is cut smaller,
+    that paint shows as a band. This finds the body faces the old attire
+    covered that the new attire leaves showing (in the ring or entrance),
+    plus reference skin, as picture coordinates for _repaint_old_attire_skin.
+    """
+    import bmesh
+    from mathutils.bvhtree import BVHTree
+
+    def tree(objects):
+        objects = [o for o in objects if o.data.polygons]
+        if not objects:
+            return None
+        bm = bmesh.new()
+        for o in objects:
+            m = o.data.copy()
+            m.transform(o.matrix_world)
+            bm.from_mesh(m)
+            bpy.data.meshes.remove(m)
+        t = BVHTree.FromBMesh(bm)
+        bm.free()
+        return t
+
+    import bpy
+    uv_layer = body.data.uv_layers.active
+    if uv_layer is None:
+        return None
+    flag = lambda o: int(o.mdl_properties.appearance_flag) & 3
+    old = tree(old_clothing)
+    ring = tree([o for o in new_clothing if flag(o) != 1])
+    entrance = tree([o for o in new_clothing if flag(o) != 2])
+    if old is None:
+        return None
+    world, rot = body.matrix_world, body.matrix_world.to_3x3()
+
+    def covered(t, point, normal):
+        if t is None:
+            return False
+        if t.ray_cast(point + normal * .05, normal, reach)[0] is not None:
+            return True
+        hit = t.find_nearest(point, touch)
+        return hit[0] is not None
+
+    under_old, showing = [], []
+    for v in body.data.vertices:
+        point, normal = world @ v.co, (rot @ v.normal).normalized()
+        under_old.append(covered(old, point, normal))
+        showing.append(not covered(ring, point, normal) or not covered(entrance, point, normal))
+    # A garment edge can cross a face whose corners are all covered, so one
+    # ring of neighbouring faces under the old attire comes along too.
+    edge = set()
+    for poly in body.data.polygons:
+        verts = list(poly.vertices)
+        if any(under_old[i] for i in verts) and any(showing[i] for i in verts):
+            edge.update(verts)
+    faces, skin = [], []
+    for poly in body.data.polygons:
+        verts = list(poly.vertices)
+        uvs = [tuple(uv_layer.data[i].uv) for i in poly.loop_indices]
+        if any(under_old[i] for i in verts) and any(i in edge for i in verts):
+            faces.append(uvs)
+        elif all(showing[i] and not under_old[i] for i in verts):
+            skin.extend(uvs)
+    return {'faces': faces, 'skin_uvs': skin[::7],
+            'old_covered_vertices': sum(under_old),
+            'old_covered_showing_vertices': sum(1 for a, b in zip(under_old, showing) if a and b)}
+
+
+def _body_color_texture(base_directory, character_name):
+    """The body's colour .dds in a BaseModel folder, found by its material binding."""
+    from WWE2K_MDL.Blender.Extras.jmtl_resolver import extract_full_material_metadata
+    base_directory = Path(base_directory)
+    materials = [p for p in base_directory.iterdir() if p.is_dir() and p.name.casefold() == 'materials']
+    textures = [p for p in base_directory.iterdir() if p.is_dir() and p.name.casefold() == 'textures']
+    if len(materials) != 1 or len(textures) != 1:
+        return None
+    body = [p for p in materials[0].iterdir() if p.name.casefold() == 'body.jmtl']
+    if len(body) != 1:
+        return None
+    meta = extract_full_material_metadata(body[0].read_bytes()) or {}
+    wanted = meta.get('color_map_hash')
+    for p in textures[0].iterdir():
+        if p.is_file() and p.suffix.casefold() == '.dds' and wanted == _fnv(
+                'Characters/%s/%s/Textures/%s.tex' % (character_name, base_directory.name, p.stem)):
+            return p
+    return None
+
+
+def _repaint_old_attire_skin(base_directory, character_name, plan, *, dark=.45, grow=2, solid=24, reach_px=40):
+    """Paint skin over old-attire paint the new attire leaves showing (OUTPUT copy).
+
+    Only texels inside the faces the plan found, and only those much darker
+    than the base's own visible skin, are refilled from the skin around
+    them. Tattoos and everything else on the picture keep their bytes.
+    """
+    if not plan or not plan['faces'] or not plan['skin_uvs']:
+        return []
+    import numpy as np
+    import dxt1
+    texture = _body_color_texture(base_directory, character_name)
+    if texture is None:
+        return []
+    before = texture.read_bytes()
+    try:
+        width, height, _, _ = dxt1.header(before)
+    except dxt1.DdsError:
+        return []
+    img = dxt1.decode_level(before, 0).astype(np.float32)
+    lum = img @ np.array([.299, .587, .114], np.float32)
+
+    def pixel(uv):
+        return (min(width - 1, max(0, int(uv[0] % 1.0 * width))),
+                min(height - 1, max(0, int((1 - uv[1] % 1.0) * height))))
+
+    skin_lum = float(np.median([lum[y, x] for x, y in map(pixel, plan['skin_uvs'])]))
+    if skin_lum < 40:
+        return []
+    region = np.zeros((height, width), bool)
+    for tri in plan['faces']:
+        pts = np.array([(u % 1.0 * width, (1 - v % 1.0) * height) for u, v in tri], np.float32)
+        x0, y0 = np.floor(pts.min(0)).astype(int) - grow
+        x1, y1 = np.ceil(pts.max(0)).astype(int) + grow
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width - 1), min(y1, height - 1)
+        if x1 < x0 or y1 < y0 or x1 - x0 > width // 4 or y1 - y0 > height // 4:
+            continue
+        ys, xs = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        px, py = xs + .5, ys + .5
+        inside = np.zeros(xs.shape, bool)
+        for k in range(1, len(pts) - 1):  # fan of triangles (quads and n-gons)
+            a, b, c = pts[0], pts[k], pts[k + 1]
+            d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(d) < 1e-9:
+                continue
+            l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / d
+            l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / d
+            e = grow / max(1.0, float(np.abs(pts).max()))  # tiny slack, grown below
+            inside |= (l1 >= -e) & (l2 >= -e) & (1 - l1 - l2 >= -e)
+        region[y0:y1 + 1, x0:x1 + 1] |= inside
+    for _ in range(grow):  # reach the UV-island edge texels too
+        r = region.copy()
+        r[1:] |= region[:-1]; r[:-1] |= region[1:]; r[:, 1:] |= region[:, :-1]; r[:, :-1] |= region[:, 1:]
+        region = r
+    # Paint is solid: a whole patch of the picture is dark. Tattoo line work,
+    # nipples and shading are not, so they are never seeds.
+    dark_mask = lum < dark * skin_lum
+    r = solid
+    ii = np.pad(dark_mask.astype(np.int32), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    full = np.zeros_like(dark_mask)
+    k = 2 * r + 1
+    full[r:height - r, r:width - r] = (ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]) == k * k
+    # Seeds are deep inside big paint; grow through connected dark texels
+    # (out to the paint's edges), then keep only what lies in the faces.
+    paint = full
+    for _ in range(r + reach_px):
+        p = paint.copy()
+        p[1:] |= paint[:-1]; p[:-1] |= paint[1:]; p[:, 1:] |= paint[:, :-1]; p[:, :-1] |= paint[:, 1:]
+        paint = p & dark_mask
+    paint &= region
+    if paint.sum() < 16:
+        return []
+    for _ in range(6):  # soft dark edges of the paint (block compression smears them)
+        p = paint.copy()
+        p[1:] |= paint[:-1]; p[:-1] |= paint[1:]; p[:, 1:] |= paint[:, :-1]; p[:, :-1] |= paint[:, 1:]
+        paint = p & (region | paint) & (lum < .9 * skin_lum)
+    ys, xs = np.nonzero(paint)
+    m = 48
+    y0, y1 = max(ys.min() - m, 0), min(ys.max() + m + 1, height)
+    x0, x1 = max(xs.min() - m, 0), min(xs.max() + m + 1, width)
+    crop = img[y0:y1, x0:x1]
+    want = paint[y0:y1, x0:x1]
+    # Fill from the skin of the same faces, not from whatever lies past the
+    # UV island's edge (another part's picture would tint the seam).
+    known = ~want & (lum[y0:y1, x0:x1] >= .9 * skin_lum) & region[y0:y1, x0:x1]
+    if known.sum() < 64:
+        known = ~want & (lum[y0:y1, x0:x1] >= dark * skin_lum)
+    img[y0:y1, x0:x1] = dxt1.pull_push_fill(crop, known, want)
+    after, blocks = dxt1.patch(before, img, paint)
+    texture.write_bytes(after)
+    return [{'kind': 'old_attire_paint', 'relative_path': texture.relative_to(base_directory).as_posix(),
+             'reason': 'Body picture painted for the old attire, left showing by the new attire',
+             'before_sha256': hashlib.sha256(before).hexdigest(),
+             'after_sha256': hashlib.sha256(after).hexdigest(),
+             'repainted_texels': int(paint.sum()), 'blocks_rewritten': int(blocks),
+             'skin_luminance': round(skin_lum, 1),
+             'old_covered_showing_vertices': plan['old_covered_showing_vertices']}]
+
+
 def _verify_copied_base(source_base, output_base, original_hashes, repairs):
     """Allow only the explicitly audited missing-eyelash binding exception."""
     from WWE2K_MDL.Blender.Extras.jmtl_resolver import extract_full_material_metadata
     if _manifest(source_base) != original_hashes:
         raise RuntimeError('Source BaseModel files changed during the job')
     expected = dict(original_hashes)
+    paints = [r for r in repairs if r.get('kind') == 'old_attire_paint']
+    repairs = [r for r in repairs if r.get('kind') != 'old_attire_paint']
+    if len(paints) > 1:
+        raise RuntimeError('Only one body texture repaint is allowed')
+    for paint in paints:
+        path = paint['relative_path']
+        if (not path.casefold().startswith('textures/') or not path.casefold().endswith('.dds')
+                or expected.get(path) != paint['before_sha256']
+                or sha256(Path(output_base) / path) != paint['after_sha256']):
+            raise RuntimeError('Unapproved BaseModel texture change')
+        expected[path] = paint['after_sha256']
     if len(repairs) > 1:
         raise RuntimeError('Only one output eyelash material repair is allowed')
     for repair in repairs:
@@ -198,9 +399,8 @@ def _classify_mesh(obj):
     if any(hair) and (not all(hair) or len(known) != len(shaders)):
         raise ValueError('Mesh %s mixes hair and other/unknown shader materials; split it explicitly first'
                          % obj.data.name)
-    if by_name and known and not all(hair):
-        raise ValueError('Mesh %s has a hair name but a nonhair shader; manual classification required'
-                         % obj.data.name)
+    # A mesh named as hair with a gear shader is hair gear the author filed
+    # with the hair (a hair tie, a bun wrap): it goes where the hair goes.
     if by_name or (known and all(hair)):
         return 'hair'
     if name.casefold() in {'m_body', 'm_head', 'm_head_caruncle', 'm_eye', 'm_teeth',
@@ -253,6 +453,7 @@ def _donor_body_counts(job):
     # Triangles on an open cut of the donor body (a commentary torso stub ends
     # at the chest): near those, inside/outside cannot be told from the normal.
     job['_donor_body_open_tris'] = {i for i, t in enumerate(tris) if any(v in open_vertices for v in t)}
+    job['_donor_shown_tris'] = _donor_shown_tris(job, donor_base['meshes'])
     for obj in donor_base['objects']:
         bpy.data.objects.remove(obj, do_unlink=True)
     for mesh in list(bpy.data.meshes):
@@ -260,6 +461,45 @@ def _donor_body_counts(job):
             bpy.data.meshes.remove(mesh)
     return counts
 
+
+
+def _donor_shown_tris(job, meshes):
+    """Donor body triangles the donor attire leaves showing, per look.
+
+    Read from the donor attire's own hide-mask on the donor's own body (the
+    only body in the scene at this point), in the same triangle order as the
+    donor body tree. None when the donor has no usable hide-mask, so nothing
+    is decided from it. A fabric point just under skin the donor showed was
+    never visible on the donor (a trunks waistband tucked under the belly);
+    under hidden skin it was what covered that spot (a snug tape edge).
+    """
+    try:
+        from WWE2K_MDL.Serialize.hpl_roundtrip import extract_hpl_from_mcd, apply_hpl_to_basemodel
+        hpl = extract_hpl_from_mcd(str(job['donor_attire']))
+        if not hpl or len(hpl) <= 32:
+            return None
+        ok, _ = apply_hpl_to_basemodel(hpl)
+        if not ok:
+            return None
+    except Exception as error:  # the masks are a refinement; never fail the swap
+        print('Donor hide-mask not read: %s' % error)
+        return None
+    shown = {'HPL_Ring': set(), 'HPL_Entrance': set()}
+    offset = 0
+    for obj in meshes:
+        if clean_mesh(obj.data.name).casefold() not in ('m_body', 'm_head'):
+            continue
+        for name, triangles in shown.items():
+            group = obj.vertex_groups.get(name)
+            hidden = {v.index for v in obj.data.vertices for g in v.groups
+                      if group is not None and g.group == group.index and g.weight > 0}
+            for k, t in enumerate(obj.data.loop_triangles):
+                if not any(i in hidden for i in t.vertices):
+                    triangles.add(offset + k)
+        offset += len(obj.data.loop_triangles)
+    if not any(len(t) < offset for t in shown.values()):
+        return None  # the mask hides nothing: no sign of what the author meant
+    return shown
 
 
 def _apply_donor_hpl(job, base, donor_counts, warnings):
@@ -319,6 +559,19 @@ def _fabric_behind(tree, occluder, p, n, limit=4.0):
         return False
     far_side = occluder.ray_cast(p - n * .05, -n, limit) if occluder is not None else (None, None, None, None)
     return far_side[0] is None or hit[3] < far_side[3]
+
+
+def _fabric_at_skin(tree, p, n, reach=.3):
+    """True when same-facing clothing touches skin point ``p`` (within ``reach`` cm).
+
+    A shoe sole lying on the sole of the foot, a hair above or below it: the
+    rays that look for fabric outside or behind the skin start a little off
+    the skin and miss a surface that close, which left specks of the foot
+    showing through Moxley's soles. Hiding such skin cannot open a hole,
+    because the fabric is right there facing the same way.
+    """
+    location, face_normal, _, distance = tree.find_nearest(p, reach)
+    return location is not None and face_normal is not None and face_normal.dot(n) > .5
 
 
 def _skin_poking_out(tree, occluder, p, n, poke=15.0):
@@ -444,6 +697,10 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
             continue
         eligible, skipped = [], {}
         hidden_by_design = _DONOR_HIDDEN.get(obj.name, set())
+        if obj.name in _EASED:
+            # Eased, not fitted: the points tucked under shown donor skin are
+            # still under the skin, and that skin must stay to hide them.
+            hidden_by_design = hidden_by_design | _UNDER_SHOWN_SKIN.get(obj.name, set())
         obj.data.calc_loop_triangles()
         for triangle in obj.data.loop_triangles:
             if hidden_by_design and any(v in hidden_by_design for v in triangle.vertices):
@@ -527,6 +784,7 @@ def _generate_hpl(base, clothing, outward=2.5, inward=4.0, poke=15.0, *,
                 normal = normal.normalized()
                 hit = tree.ray_cast(point + normal * .01, normal, outward)[0]
                 return (hit is not None
+                        or _fabric_at_skin(tree, point, normal)
                         or _fabric_behind(tree, occluder, point, normal, inward)
                         or (is_body and _skin_poking_out(tree, occluder, point, normal, poke)))
             covered = set()
@@ -600,7 +858,7 @@ def _prune_visible_masks(base, clothing, *, _coverage_trees=None):
                 n = (normal_matrix @ vertex.normal).normalized()
                 if n.length < .5:
                     continue
-                if cloth is not None and _skin_poking_out(cloth, occluder, p, n):
+                if cloth is not None and (_fabric_at_skin(cloth, p, n) or _skin_poking_out(cloth, occluder, p, n)):
                     continue
                 tangent = n.orthogonal().normalized()
                 other = n.cross(tangent)
@@ -614,6 +872,55 @@ def _prune_visible_masks(base, clothing, *, _coverage_trees=None):
                 group.remove(drop)
             pruned['%s %s' % (clean_mesh(body.data.name), mode)] = len(drop)
     return pruned
+
+
+def _normalize_base_names(base, warnings):
+    """Label the base body and head when the model's own mesh names are wrong.
+
+    Some community base models name their meshes badly: Ace Austin's body,
+    head and eye-corner meshes are all called M_Head; Austin Gunn's head is
+    called M_Body. The importer names each object after its material, so
+    'body:skinned' is the body and the bigger 'head:skinned' the head. In the
+    scene, those get the M_Body / M_Head labels the swap works with (the base
+    model files are copied untouched, never re-exported).
+
+    The game finds a hide-mask's mesh by its real name, so a mask is written
+    only when the real name is right and no other mesh shares it; the others
+    are marked and left without a mask, like the base attire had them.
+    """
+    meshes = base['meshes']
+    real = {o: clean_mesh(o.data.name) for o in meshes}
+    counts = {}
+    for name in real.values():
+        counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+    by_material = lambda prefix: [o for o in meshes if o.name.casefold().startswith(prefix)]
+    bodies = [o for o in meshes if real[o].casefold() == 'm_body']
+    heads = [o for o in meshes if real[o].casefold() == 'm_head']
+    if len(bodies) == 1 and len(heads) == 1:
+        return {'renamed': False}
+    body = by_material('body:')
+    head = sorted(by_material('head:'), key=lambda o: len(o.data.vertices), reverse=True)
+    if len(body) != 1 or not head:
+        return {'renamed': False, 'reason': 'body/head could not be told apart by material'}
+    body, head = body[0], head[0]
+    result = {'renamed': True, 'real_names': {}, 'masks_written_for': [], 'masks_skipped_for': []}
+    for obj in meshes:
+        if obj not in (body, head) and real[obj].casefold() in ('m_body', 'm_head'):
+            obj.data.name = real[obj] + '_' + obj.name.split(':')[0] + '_not_body'
+    for obj, label in ((body, 'M_Body'), (head, 'M_Head')):
+        result['real_names'][label] = real[obj]
+        obj.data.name = label
+        if real[obj].casefold() == label.casefold() and counts[label.casefold()] == 1:
+            result['masks_written_for'].append(label)
+        else:
+            obj['swap_mask_unsafe'] = True
+            result['masks_skipped_for'].append(label)
+    if result['masks_skipped_for']:
+        warnings.append('The base model names its meshes wrongly (%s), so no skin hide-mask was written for %s. '
+                        'The base attire had none either; check for skin poking through tight clothing.'
+                        % (', '.join('%s is called %s' % (k, v) for k, v in result['real_names'].items()),
+                           ' and '.join(result['masks_skipped_for'])))
+    return result
 
 
 def _body_hide_masks(job, base, clothing, donor_counts, warnings, *, fit_report=None):
@@ -646,6 +953,14 @@ def _body_hide_masks(job, base, clothing, donor_counts, warnings, *, fit_report=
     result['generated_mask_diagnostics'] = diagnostics
     result['visible_points_unhidden'] = _prune_visible_masks(base, clothing,
                                                           _coverage_trees=coverage_trees)
+    for body in base['meshes']:
+        if body.get('swap_mask_unsafe'):
+            # The game would apply this mask to whichever mesh has the real name.
+            for name in ('HPL_Ring', 'HPL_Entrance'):
+                group = body.vertex_groups.get(name)
+                if group is not None:
+                    body.vertex_groups.remove(group)
+            result.setdefault('not_written_wrong_mesh_name', []).append(clean_mesh(body.data.name))
     for body in base['meshes']:
         if clean_mesh(body.data.name).casefold() not in ('m_body', 'm_head'):
             continue
@@ -1000,9 +1315,19 @@ class _Tee(io.TextIOBase):
 
 
 _DONOR_HIDDEN = {}
+# Points just under donor skin that the donor attire left showing (its own
+# hide-mask): never visible on the donor. Kept tucked where the garment is
+# only eased (matching bodies), not fitted.
+_UNDER_SHOWN_SKIN = {}
+# How deep (cm, negative) each point a little under donor skin sat there.
+_TUCK_DEPTH = {}
+# Every point a little under donor skin: the donor's own body (and its mask)
+# took care of it there, so easing never pushes it out.
+_UNDER_DONOR_SKIN = {}
+_EASED = set()
 
 
-def _mark_donor_hidden(job, clothing, report, depth=2.0):
+def _mark_donor_hidden(job, clothing, report, depth=2.0, tucked_depth=.15):
     """Record garment vertices that sit inside the DONOR's own body.
 
     Mod authors often tuck panels deep inside the body on purpose (e.g. the
@@ -1011,17 +1336,31 @@ def _mark_donor_hidden(job, clothing, report, depth=2.0):
     bands sit just under the skin and must still cover it (MJF wrist tapes). Those parts must
     stay hidden on the new body too: they are never pushed out, and they never
     count as fabric that covers skin, so the skin over them is not masked.
+
+    Shallower points (``tucked_depth`` to ``depth`` cm) are recorded apart
+    when the donor's own hide-mask leaves the skin over them showing in every
+    look the garment is worn: the author tucked them under the skin (Dalton
+    Castle's black trunks waistband). The MJF tape edges sit under skin the
+    donor hides, so they are not among them.
     """
     _DONOR_HIDDEN.clear()
+    _UNDER_SHOWN_SKIN.clear()
+    _TUCK_DEPTH.clear()
+    _UNDER_DONOR_SKIN.clear()
+    _EASED.clear()
     tree = job.get('_donor_body_tree')
     _DONOR_TREE['tree'] = tree
-    summary = {}
+    summary, tucked_summary = {}, {}
     if tree is None:
         report['donor_hidden_parts'] = {'available': False}
         return
     open_tris = job.get('_donor_body_open_tris') or set()
+    shown = job.get('_donor_shown_tris')
     for obj in clothing:
-        hidden = set()
+        hidden, tucked, under = set(), set(), set()
+        depths = {}
+        ring, entrance = _clothing_visibility(obj)
+        looks = [shown[n] for n, seen in (('HPL_Ring', ring), ('HPL_Entrance', entrance)) if seen] if shown else []
         for vertex in obj.data.vertices:
             point = obj.matrix_world @ vertex.co
             location, normal, index, distance = tree.find_nearest(point)
@@ -1034,9 +1373,21 @@ def _mark_donor_hidden(job, clothing, report, depth=2.0):
                 continue
             if signed < -depth:
                 hidden.add(vertex.index)
+            elif signed < -tucked_depth:
+                under.add(vertex.index)
+                depths[vertex.index] = signed
+                if looks and all(index in t for t in looks):
+                    tucked.add(vertex.index)
         _DONOR_HIDDEN[obj.name] = hidden
+        _UNDER_SHOWN_SKIN[obj.name] = tucked
+        _TUCK_DEPTH[obj.name] = depths
+        _UNDER_DONOR_SKIN[obj.name] = under
         summary[clean_mesh(obj.data.name)] = len(hidden)
-    report['donor_hidden_parts'] = {'available': True, 'vertices_hidden_by_donor_body': summary}
+        if tucked:
+            tucked_summary[clean_mesh(obj.data.name)] = len(tucked)
+    report['donor_hidden_parts'] = {'available': True, 'vertices_hidden_by_donor_body': summary,
+                                    'donor_mask_read': shown is not None,
+                                    'vertices_under_shown_donor_skin': tucked_summary}
 
 
 def _conform_tight_garments(body_parts, bundle, report, warnings, *, inside=25.0, float_gap=2.0,
@@ -1886,6 +2237,37 @@ def _keep_deep_spots(obj, start, before, limit, *, radius=4.0, fade=5.0):
             'radius_cm': radius, 'fade_cm': fade}
 
 
+def _retuck(body_parts, obj):
+    """Keep fabric the donor tucked under its skin as deep under the base skin.
+
+    A trunks or underwear waistband often ends a few millimetres under the
+    belly, so its dark inner edge never shows. Easing leaves those points
+    where they were on the donor body; on a base belly shaped a little
+    differently they can end up just above the skin as a dark line. Each is
+    moved straight in until it is as deep under the base skin as it was
+    under the donor's. Points already deeper are left alone.
+    """
+    depths = _TUCK_DEPTH.get(obj.name) or {}
+    if not depths:
+        return {'vertices': 0}
+    rows = _skin_gaps(body_parts, obj)
+    inverse = obj.matrix_world.inverted().to_3x3()
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    moved, largest = 0, 0.0
+    for i, donor_depth in depths.items():
+        row = rows[i] if i < len(rows) else None
+        if row is None or row[0] <= donor_depth:
+            continue
+        delta = inverse @ (row[1] * (donor_depth - row[0]))
+        obj.data.vertices[i].co = obj.data.vertices[i].co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        moved += 1
+        largest = max(largest, row[0] - donor_depth)
+    obj.data.update()
+    return {'vertices': moved, 'largest_cm': round(largest, 2)}
+
+
 def _ease_out_shallow(body_parts, obj, *, depth=9.0, clearance=.4, radius=6.0, rounds=6):
     """Close small holes in an unfitted garment without making it hug the body.
 
@@ -1894,11 +2276,17 @@ def _ease_out_shallow(body_parts, obj, *, depth=9.0, clearance=.4, radius=6.0, r
     above the skin. Each vertex takes the largest needed push within
     ``radius`` cm, faded with smoothstep, so the fabric lifts as one broad
     gentle bulge instead of following abs and pecs. Deeper spots and points
-    tucked inside the donor body by design are left alone.
+    tucked inside the donor body by design are left alone. So are points just under donor
+    skin the donor attire left showing (a trunks waistband tucked under the
+    belly): the donor never showed them, so neither does the swap.
+    And points a little under donor skin the donor did hide (a crotch seam):
+    the base body is masked there in the same way, so pushing them out only
+    makes a bulge.
     """
     from mathutils import Vector
     from mathutils.kdtree import KDTree
-    tucked = _DONOR_HIDDEN.get(obj.name, set())
+    tucked = _DONOR_HIDDEN.get(obj.name, set()) | _UNDER_DONOR_SKIN.get(obj.name, set())
+    _EASED.add(obj.name)
     world = obj.matrix_world
     inverse = world.inverted()
     keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
@@ -1954,6 +2342,123 @@ def _ease_out_shallow(body_parts, obj, *, depth=9.0, clearance=.4, radius=6.0, r
             'depth_cm': depth, 'radius_cm': radius}
 
 
+def _hug_garment(body_parts, obj, *, cover=(), gap=.35, reach=15.0, iterations=80, cover_reach=8.0):
+    """Pull a loose garment in until it hugs the base body (owner's choice).
+
+    Some authors model tights a couple of centimetres off the skin with a
+    flared waistband (EDW's Gunn tights). The inner layer, the fabric with no
+    other fabric between it and the skin, is pulled straight in to ``gap`` cm
+    above the skin; outer layers (a folded band, piping) follow through a
+    smooth field over the mesh, so the fabric keeps its thickness. Fabric
+    further than ``reach`` cm out (a hanging tassel) and fabric under the skin
+    are left where they are, and so is fabric under another garment in
+    ``cover`` (tights inside boots): the boots were fitted over that fabric.
+    """
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    verts, tris = [], []
+    for part in body_parts:
+        offset = len(verts)
+        verts.extend(part.matrix_world @ v.co for v in part.data.vertices)
+        part.data.calc_loop_triangles()
+        tris.extend(tuple(offset + i for i in t.vertices) for t in part.data.loop_triangles)
+    body = BVHTree.FromPolygons(verts, tris, all_triangles=True)
+    world = obj.matrix_world
+    points = [world @ v.co for v in obj.data.vertices]
+    obj.data.calc_loop_triangles()
+    cloth = BVHTree.FromPolygons(points, [tuple(t.vertices) for t in obj.data.loop_triangles], all_triangles=True)
+    over = None
+    cover_verts, cover_tris = [], []
+    for part in cover:
+        offset = len(cover_verts)
+        cover_verts.extend(part.matrix_world @ v.co for v in part.data.vertices)
+        part.data.calc_loop_triangles()
+        cover_tris.extend(tuple(offset + i for i in t.vertices) for t in part.data.loop_triangles)
+    if cover_tris:
+        over = BVHTree.FromPolygons(cover_verts, cover_tris, all_triangles=True)
+    targets, pinned, covered = {}, 0, 0
+    for i, point in enumerate(points):
+        location, normal, _, _ = body.find_nearest(point)
+        if location is None:
+            continue
+        normal = normal.normalized()
+        signed = (point - location).dot(normal)
+        if signed <= gap or signed > reach:
+            targets[i] = Vector()
+            pinned += 1
+            continue
+        if over is not None and over.ray_cast(point + normal * .02, normal, cover_reach)[0] is not None:
+            targets[i] = Vector()
+            covered += 1
+            continue
+        # Another layer of this garment between here and the skin: an outer layer.
+        if cloth.ray_cast(point - normal * .05, -normal, signed - gap)[0] is not None:
+            continue
+        targets[i] = -normal * (signed - gap)
+    neighbors = [[] for _ in points]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    field = [targets.get(i, Vector()) for i in range(len(points))]
+    for _ in range(iterations):
+        field = [targets[i] if i in targets else
+                 (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) if neighbors[i] else field[i])
+                 for i in range(len(points))]
+    inverse = world.inverted().to_3x3()
+    keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else ()
+    moved, largest = 0, 0.0
+    for i, vertex in enumerate(obj.data.vertices):
+        if field[i].length < 1e-4:
+            continue
+        delta = inverse @ field[i]
+        vertex.co = vertex.co + delta
+        for key in keys:
+            key.data[i].co = key.data[i].co + delta
+        moved += 1
+        largest = max(largest, field[i].length)
+    obj.data.update()
+    # Pulling in can sink fabric under the skin where the body curves (the
+    # crotch, the hip bone): lift those spots back out to the gap, blending
+    # the lift into the fabric around them.
+    lifted = 0
+    for _ in range(4):
+        lift = {}
+        for i, v in enumerate(obj.data.vertices):
+            point = world @ v.co
+            location, normal, _, _ = body.find_nearest(point)
+            if location is None:
+                continue
+            normal = normal.normalized()
+            signed = (point - location).dot(normal)
+            if -reach < signed < gap * .6:
+                lift[i] = location + normal * gap - point
+        if not lift:
+            break
+        field = [lift.get(i, Vector()) for i in range(len(points))]
+        for _ in range(6):
+            field = [lift[i] if i in lift else
+                     (sum((field[j] for j in neighbors[i]), Vector()) / len(neighbors[i]) * .8 if neighbors[i] else field[i])
+                     for i in range(len(points))]
+        for i, vertex in enumerate(obj.data.vertices):
+            if field[i].length < 1e-4:
+                continue
+            delta = inverse @ field[i]
+            vertex.co = vertex.co + delta
+            for key in keys:
+                key.data[i].co = key.data[i].co + delta
+        obj.data.update()
+        lifted += len(lift)
+    under = 0
+    for v in obj.data.vertices:
+        location, normal, _, _ = body.find_nearest(world @ v.co)
+        if location is not None and ((world @ v.co) - location).dot(normal.normalized()) < 0:
+            under += 1
+    return {'status': 'hugged', 'gap_cm': gap, 'moved_vertices': moved, 'left_under_cover': covered,
+            'largest_move_cm': round(largest, 2), 'lifted_back_out': lifted,
+            'vertices_under_skin_after': under}
+
+
 def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
     if not enabled:
         report['fit'] = {'enabled': False, 'objects': []}
@@ -1962,11 +2467,28 @@ def _fit(body_parts, bundle, enabled, report, warnings, *, unfitted=()):
     from garment_fit import fit_garments
     fits = []
     total = len(bundle['clothing'])
+    # Some bases are only an upper body (the legs came with the old attire).
+    # Fitting a garment against skin that is not there drags it toward the
+    # nearest skin there is: boots end up pushed out of shape.
+    skin_floor = min((min((part.matrix_world @ v.co).z for v in part.data.vertices)
+                      for part in body_parts if part.data.vertices), default=None)
     for index, obj in enumerate(bundle['clothing']):
         name = clean_mesh(obj.data.name)
         progress(.49 + .20 * index / max(total, 1), 'Checking clothing fit: ' + name)
         if name.startswith('S_'):
             fits.append({'mesh': name, 'status': 'simulation_cage_unchanged'})
+            continue
+        if skin_floor is not None and obj.data.vertices:
+            below = sum(1 for v in obj.data.vertices if (obj.matrix_world @ v.co).z < skin_floor - 2.0)
+            if below > .5 * len(obj.data.vertices):
+                fits.append({'mesh': name, 'status': 'no_base_skin_here_unchanged',
+                             'base_skin_starts_cm': round(skin_floor, 1),
+                             'vertices_below': below})
+                continue
+        if 'mouthguard' in name.casefold() or 'mouth_guard' in name.casefold():
+            # Sits inside the mouth by design (the masks skip it too): any
+            # push against the face skin only moves it out of the mouth.
+            fits.append({'mesh': name, 'status': 'interior_item_unchanged'})
             continue
         if name.casefold() in {str(n).casefold() for n in unfitted}:
             # Owner's choice: keep the donor shape (e.g. a smooth shirt over a
@@ -2162,6 +2684,67 @@ def _borrow_base_clothing_materials(job, attire, report):
         borrowed.append({'material': generated_path.name, 'source': str(originals[key][0]),
                          'generated_bytes': len(generated), 'borrowed_bytes': len(original)})
     return borrowed
+
+
+def _restore_donor_clothing_materials(job, attire, report):
+    """Ship the donor's own .jmtl for donor clothing, pointed at the new folder.
+
+    The exporter rewrites clothing materials from a template: the author's
+    shine, roughness, cut-out and two-sided settings are replaced by defaults,
+    so cloth reads differently in game (Moxley's shoes looked see-through and
+    his shirt hem the wrong shade). Texture references are a hash of the
+    texture's path, ``Characters/<char>/<attire>/Textures/<stem>.tex``, so the
+    donor's file is kept byte for byte with only its local texture hashes
+    swapped for the new path. Used only when the shader matches and both
+    primary maps then equal the ones the export verified; otherwise the
+    generated file stays.
+    """
+    from WWE2K_MDL.Blender.Extras.jmtl_resolver import extract_full_material_metadata
+    from merge_helpers import clean_material_name
+    donor_attire_dir = job['donor_attire'].parent
+    source_dir = next((p for p in donor_attire_dir.iterdir()
+                       if p.is_dir() and p.name.casefold() == 'materials'), None)
+    output_dir = attire / 'Materials'
+    donor_textures = _texture_directory(job['donor_attire'])
+    if source_dir is None or donor_textures is None or not output_dir.is_dir():
+        return []
+    wanted = {clean_material_name(entry['material']).casefold(): entry.get('expected_primary_refs') or {}
+              for entry in report['textures']['materials'] if entry['role'] == 'donor_clothing'}
+    originals = {}
+    for path in source_dir.glob('*.jmtl'):
+        originals.setdefault(path.stem.casefold(), []).append(path)
+    old_prefix = 'Characters/%s/%s/Textures/' % (Path(job['donor_character']).name, donor_attire_dir.name)
+    new_prefix = 'Characters/%s/%s/Textures/' % (job['base_character'].name, attire.name)
+    shipped = {p.stem.casefold() for p in (attire / 'Textures').iterdir() if p.is_file()} \
+        if (attire / 'Textures').is_dir() else set()
+    remap = {_fnv(old_prefix + p.stem + '.tex'): _fnv(new_prefix + p.stem + '.tex')
+             for p in donor_textures.iterdir() if p.is_file() and p.stem.casefold() in shipped}
+    restored = []
+    for generated_path in sorted(output_dir.glob('*.jmtl')):
+        key = generated_path.stem.casefold()
+        if key not in wanted or len(originals.get(key, [])) != 1:
+            continue
+        original = originals[key][0].read_bytes()
+        generated = generated_path.read_bytes()
+        data, swapped = original, 0
+        for old, new in remap.items():
+            needle = struct.pack('<Q', old)
+            count = data.count(needle)
+            if count:
+                data = data.replace(needle, struct.pack('<Q', new))
+                swapped += count
+        before = extract_full_material_metadata(data)
+        after = extract_full_material_metadata(generated)
+        if not before or not after or before.get('shader_byte') != after.get('shader_byte'):
+            continue
+        refs = wanted[key]
+        if not refs or any(before.get(field) != value for field, value in refs.items()):
+            continue
+        generated_path.write_bytes(data)
+        restored.append({'material': generated_path.name, 'source': str(originals[key][0]),
+                         'generated_bytes': len(generated), 'restored_bytes': len(data),
+                         'texture_refs_repointed': swapped})
+    return restored
 
 
 def _validate_exported_material_refs(attire, report):
@@ -2490,6 +3073,7 @@ def _gentle_refit(body_parts, obj, saved, *, alike=.7, stretch=.7):
         print('Kept the fitted shape of %s: bodies differ by %.2f cm there, stretch %.2f cm' % (name, median, worst))
         return None
     eased = _ease_out_shallow(body_parts, obj)
+    eased['retucked'] = _retuck(body_parts, obj)
     eased.update(status='eased_matching_bodies', undone_edge_stretch_cm=round(worst, 2),
                  median_body_difference_cm=round(median, 2))
     return eased
@@ -2549,6 +3133,7 @@ def run(config):
         donor_body_counts = _donor_body_counts(job)
         progress(.08, 'Importing base body and face')
         base = _import_model(job['base_model'], 'base_model')
+        report['base_mesh_names'] = _normalize_base_names(base, warnings)
         progress(.20, 'Importing preserved hair')
         original_attire = _import_model(job['base_attire'], 'base_attire')
         progress(.32, 'Importing donor clothing')
@@ -2643,6 +3228,13 @@ def run(config):
             _conform_tight_garments([bodies[0], heads[0]], bundle, report, warnings)
         _fit([bodies[0], heads[0]], bundle, job['fit_clothing'], report, warnings,
              unfitted=job.get('unfitted_parts', ()))
+        hug = {str(n).casefold() for n in job.get('hug_parts', ())}
+        if hug:
+            report['hugged'] = [dict(mesh=clean_mesh(o.data.name), **_hug_garment(
+            [bodies[0], heads[0]], o, reach=float(job.get('hug_reach_cm') or 15.0),
+            cover=[c for c in bundle['clothing'] if c is not o and any(
+                t in clean_mesh(c.data.name).casefold() for t in ('shoe', 'boot', 'sock', 'knee', 'shin'))]))
+                                for o in bundle['clothing'] if clean_mesh(o.data.name).casefold() in hug]
         if job['fit_clothing']:
             report['layering'] = _keep_layers(bundle['clothing'], layers_before)
             report['over_base_tape'] = _cover_kept_pieces(
@@ -2672,6 +3264,15 @@ def run(config):
             _rig_strands_to_chains(obj, bundle['armature'], prefix)
             for obj in bundle['clothing'] for mesh, prefix in (job.get('strand_chains') or {}).items()
             if clean_mesh(obj.data.name).casefold() == str(mesh).casefold()]
+        paint_plan = None
+        if job.get('repaint_old_attire_skin', True):
+            paint_plan = _old_attire_paint_plan(
+                bodies[0],
+                # Paint is left for ring gear; nobody paints skin under a robe.
+                [o for o in original_attire['meshes'] if base_classes[o] == 'clothing' and flag_of(o) & 3 != 1
+                 and not clean_mesh(o.data.name).startswith('S_') and not _obj_is_mask(o)],
+                [o for o in bundle['clothing'] + bundle['hair'][len(hair):]
+                 if not clean_mesh(o.data.name).startswith('S_') and not _obj_is_mask(o)])
         attachments, report['attachments'] = _copy_attachments(donor['collection'], bundle)
         skipped = report['attachments']['skipped_missing_bones']
         if skipped:
@@ -2716,6 +3317,13 @@ def run(config):
         report['base_model_sha256'] = original_hashes
         report['base_material_repairs'] = _repair_missing_eyelash(
             character / source_base.name, job['base_character'].name, job['repair_eyelash'])
+        report['base_material_repairs'] += _repaint_old_attire_skin(
+            character / source_base.name, job['base_character'].name, paint_plan)
+        for paint in report['base_material_repairs']:
+            if paint.get('kind') == 'old_attire_paint':
+                warnings.append('The base body picture had the old attire painted on (%d texels showing past the '
+                                'new attire); they were painted over with the skin around them in the output copy '
+                                'only (%s).' % (paint['repainted_texels'], paint['relative_path']))
         report['textures'] = _prepare_textures(job, attire / 'Textures', materials)
         # Adapt donor raw hair template when available, using only base colliders.
         # This still does not create a working YCL or claim physics are repaired.
@@ -2734,6 +3342,48 @@ def run(config):
                           and p.suffix.casefold() == '.ycl' and p.stem.casefold() == job['base_attire'].stem.casefold()]
         driven = ({m.decode() for m in re.findall(rb'S_[A-Za-z0-9_]+', base_ycl_files[0].read_bytes())}
                   if len(base_ycl_files) == 1 else set())
+        # Attire physics must come with the attire. When the base attire has
+        # no physics file and the donor's only drives clothing that is kept
+        # (no donor hair cage), the donor's file is shipped unchanged.
+        donor_ycl = None
+        if not base_ycl_files:
+            found = [p for p in job['donor_attire'].parent.iterdir() if p.is_file()
+                     and p.suffix.casefold() == '.ycl' and p.stem.casefold() == job['donor_attire'].stem.casefold()]
+            if len(found) == 1:
+                cages = {m.decode() for m in re.findall(rb'S_[A-Za-z0-9_]+', found[0].read_bytes())}
+                hair_cages = {n for n in report['selection']['excluded_donor_hair'] if clean_mesh(n).startswith('S_')}
+                hair_cages = {clean_mesh(n) for n in hair_cages} | {c for c in cages if c.casefold().startswith('s_hair')}
+                if cages and not (cages & hair_cages):
+                    donor_ycl, driven = found[0], cages
+                else:
+                    report['donor_ycl_not_used'] = 'it also drives donor hair: %s' % ', '.join(sorted(cages & hair_cages))
+        # Both attires have physics: keep the base hair sections byte for byte
+        # and add the donor clothing sections whose meshes made it into the
+        # swap with the vertex counts the physics expects.
+        merged_ycl = None
+        donor_found = [p for p in job['donor_attire'].parent.iterdir() if p.is_file()
+                       and p.suffix.casefold() == '.ycl' and p.stem.casefold() == job['donor_attire'].stem.casefold()]
+        if len(base_ycl_files) == 1 and len(donor_found) == 1 and job['donor_attire'] != job['base_attire']:
+            import ycl_merge
+            base_names = {clean_mesh(o.data.name) for o in bundle['hair']}
+            counts = {}
+            for o in bundle['clothing']:
+                counts.setdefault(clean_mesh(o.data.name), set()).add(len(o.data.vertices))
+            donor_y = ycl_merge.Ycl(donor_found[0].read_bytes())
+            expected = {donor_y.section_name(s): donor_y.vertex_count(s) for s in donor_y.sections}
+            mismatched = sorted(n for n in counts if n not in base_names and n in expected
+                                and expected[n] is not None and counts[n] != {expected[n]})
+            try:
+                data, merge_report = ycl_merge.merge(
+                    base_ycl_files[0].read_bytes(), donor_found[0].read_bytes(),
+                    lambda n: n in base_names,
+                    lambda n: n in counts and n not in base_names and n not in mismatched)
+                merge_report['vertex_count_mismatch'] = mismatched
+                merged_ycl = (data, merge_report, donor_found[0])
+                driven = {ycl_merge.Ycl(data).section_name(s) for s in ycl_merge.Ycl(data).sections}
+                report['physics_merge'] = merge_report
+            except ycl_merge.YclError as exc:
+                report['physics_merge'] = {'status': 'not merged', 'reason': str(exc), 'vertex_count_mismatch': mismatched}
         dropped = _drop_undriven_clothing_cages(bundle, driven)
         report['dropped_undriven_cages'] = dropped
         if dropped:
@@ -2762,6 +3412,7 @@ def run(config):
             candidates[0].rename(target_mtls)
         report['restored_base_hair_materials'] = _restore_base_hair_materials(job, attire, report)
         report['borrowed_base_clothing_materials'] = _borrow_base_clothing_materials(job, attire, report)
+        report['restored_donor_clothing_materials'] = _restore_donor_clothing_materials(job, attire, report)
         _validate_exported_material_refs(attire, report)
         unresolved_refs = [(entry['file'], field) for entry in report['exported_materials']
                            for field, value in entry['primary_ref_resolution'].items()
@@ -2775,7 +3426,33 @@ def run(config):
         base_ycl = [p for p in job['base_attire'].parent.iterdir() if p.is_file()
                     and p.suffix.casefold() == '.ycl' and p.stem.casefold() == job['base_attire'].stem.casefold()]
         ycl_copy = None
-        if len(base_ycl) == 1:
+        if merged_ycl is not None:
+            data, merge_report, donor_src = merged_ycl
+            target_ycl = exported_mcd.with_suffix('.ycl')
+            target_ycl.write_bytes(data)
+            if target_ycl.read_bytes() != data:
+                raise RuntimeError('Merged YCL could not be verified')
+            ycl_copy = {'source': str(base_ycl[0]), 'donor_source': str(donor_src), 'file': target_ycl.name,
+                        'sha256': sha256(target_ycl), 'from': 'merged: base hair + donor clothing',
+                        'kept_base': merge_report['kept_base'], 'added_donor': merge_report['added_donor']}
+            warnings[1] = ('Physics file merged: base hair physics (%s) kept unchanged and the donor attire\'s '
+                           'clothing physics (%s) added. Check it in game.'
+                           % (', '.join(merge_report['kept_base']) or 'none', ', '.join(merge_report['added_donor'])))
+            skipped = merge_report['skipped_donor'] + [{'section': n, 'reason': 'vertex count differs'}
+                                                      for n in merge_report['vertex_count_mismatch']]
+            if skipped:
+                warnings.append('Donor physics not carried over: %s.' % '; '.join(
+                    '%s (%s)' % (x['section'], x['reason']) for x in skipped))
+        elif donor_ycl is not None:
+            target_ycl = exported_mcd.with_suffix('.ycl')
+            shutil.copy2(donor_ycl, target_ycl)
+            if sha256(target_ycl) != sha256(donor_ycl):
+                raise RuntimeError('Donor YCL copy could not be verified')
+            ycl_copy = {'source': str(donor_ycl), 'file': target_ycl.name, 'sha256': sha256(target_ycl),
+                        'from': 'donor attire', 'drives': sorted(driven)}
+            warnings[1] = ('The base attire has no physics file; the donor attire\'s physics file (%s) was copied '
+                           'unchanged so its clothing moves. Check it in game.' % ', '.join(sorted(driven)))
+        elif len(base_ycl) == 1:
             target_ycl = exported_mcd.with_suffix('.ycl')
             shutil.copy2(base_ycl[0], target_ycl)
             if sha256(target_ycl) != sha256(base_ycl[0]):
@@ -2829,8 +3506,11 @@ def run(config):
         bpy.ops.wm.save_as_mainfile(filepath=str(blend), compress=True)
         report['warnings'] = warnings
         _json(stage / 'swap-report.json', report)
-        base_note = ('BaseModel geometry/textures preserved; output eyelash material binding repaired (see report).'
-                     if report['base_material_repairs'] else 'BaseModel copied byte-for-byte.')
+        kinds = {r.get('kind', 'eyelash') for r in report['base_material_repairs']}
+        base_note = ('BaseModel geometry preserved; changed in the output copy only (see report): %s.' % ', '.join(
+            sorted({'eyelash': 'eyelash material binding repaired',
+                    'old_attire_paint': 'old attire paint on the body picture covered with skin'}[k] for k in kinds))
+                     if kinds else 'BaseModel copied byte-for-byte.')
         (stage / 'DRAFT_NOT_GAME_READY.txt').write_text(
             'WWE 2K26 ATTIRE SWAP — VISUAL DRAFT\n\n' + '\n'.join(warnings) +
             '\n\n' + base_note + ' Base hair/scalp/beard geometry preserved.\n'

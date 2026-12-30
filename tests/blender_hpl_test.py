@@ -284,6 +284,12 @@ def run():
     beard = panel('M_Combinations')
     check(worker._classify_mesh(beard) == 'hair',
           'Claude donor-beard exclusion remains intact')
+    tie = panel('M_Hair')
+    gear = bpy.data.materials.new('h_acce')
+    gear['vc_2k26_shader_byte'] = '0x15'
+    tie.data.materials.append(gear)
+    check(worker._classify_mesh(tie) == 'hair',
+          'a hair-named mesh with a gear shader (a hair tie) is kept with the hair')
 
     reset()
     hair, stray, driven_cage, wrist = (panel('S_Hair'), panel('S_Jacket'),

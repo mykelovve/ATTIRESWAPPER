@@ -61,6 +61,7 @@ def validate_job(config: dict[str, Any]):
             'addon_dir': addon, 'helpers_dir': helpers, 'versions': versions,
             'fit_clothing': bool(config.get('fit_clothing', True)),
             'repair_eyelash': bool(config.get('repair_eyelash', True)),
+            'repaint_old_attire_skin': bool(config.get('repaint_old_attire_skin', True)),
             'use_base_hand_tape': bool(config.get('use_base_hand_tape', False)),
             'drop_donor_parts': [str(n) for n in config.get('drop_donor_parts') or ()],
             'ring_and_entrance_parts': [str(n) for n in config.get('ring_and_entrance_parts') or ()],
@@ -70,6 +71,8 @@ def validate_job(config: dict[str, Any]):
             'keep_base_arm_gear': bool(config.get('keep_base_arm_gear', False)),
             'keep_base_entrance_top': bool(config.get('keep_base_entrance_top', False)),
             'unfitted_parts': [str(n) for n in config.get('unfitted_parts') or ()],
+            'hug_parts': [str(n) for n in config.get('hug_parts') or ()],
+            'hug_reach_cm': float(config.get('hug_reach_cm') or 15.0),
             'strand_chains': {str(k): str(v) for k, v in (config.get('strand_chains') or {}).items()}}
 
 

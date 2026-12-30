@@ -348,7 +348,9 @@ def _validate_png(url):
     if all(pixels[row * stride] == 0 for row in range(height)):
         alpha = b"".join(pixels[row * stride + 4:(row + 1) * stride:4] for row in range(height))
         result.update(alpha_min=min(alpha), alpha_max=max(alpha), transparent_pixels=alpha.count(0),
-                      opaque_pixels=alpha.count(255), partial_alpha_pixels=len(alpha) - alpha.count(0) - alpha.count(255))
+                      opaque_pixels=alpha.count(255), partial_alpha_pixels=len(alpha) - alpha.count(0) - alpha.count(255),
+                      # Really partly clear, ignoring compression noise near 0 and 255.
+                      soft_alpha_pixels=sum(alpha.count(v) for v in range(16, 240)))
     return result
 
 
@@ -423,3 +425,92 @@ def annotate_failures(path, report):
     warning = '<p style="color:#ffc94a;font-weight:600">' + html.escape(message) + "</p>"
     target = Path(path)
     target.write_text(target.read_text(encoding="utf-8").replace('<div id="foot">', '<div id="foot">' + warning, 1), encoding="utf-8")
+
+
+# The Mykelovve look (same as the Profile Editor): charcoal panels, red accent,
+# Barlow type, and a lit studio backdrop behind the model. Only styling is
+# added; the viewer's geometry, shaders and controls are untouched.
+_MK_STYLE = """<style id="mk-style">
+:root,:root[data-theme="light"]{--bg:#2b2d33;--panel:#202026;--line:#383841;--text:#f8f8fa;--dim:#b6b6c1;
+--accent:#ff4a5a;--btn:#2a2a31;--btnon:#d9112b;--mkred:#d9112b}
+html,body{font:15px/1.45 Barlow,"Segoe UI",system-ui,sans-serif;background:#141417}
+#view{background:radial-gradient(ellipse 70% 75% at 50% 42%,#8d909b 0%,#5b5e68 38%,#33353c 72%,#1c1d22 100%)}
+#view::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--mkred)}
+h1{font:italic 800 18px/1.1 "Barlow Condensed","Arial Narrow",Impact,sans-serif;text-transform:uppercase;
+letter-spacing:.2px;background:rgba(20,20,23,.82);border-color:transparent;backdrop-filter:blur(6px)}
+.group{border:0;border-radius:8px;background:rgba(20,20,23,.82);backdrop-filter:blur(6px);gap:2px;padding:3px}
+.group button{background:transparent;border:0;border-radius:6px;padding:8px 14px;font-weight:600;color:var(--text)}
+.group button:hover{background:#34343c}
+.group button.on{background:var(--mkred);color:#fff}
+#help{background:rgba(20,20,23,.82);border:0;color:var(--dim);backdrop-filter:blur(6px)}
+#side{background:#18181c;border-left:1px solid #26262c}
+#side h2{font:italic 800 20px/1.1 "Barlow Condensed","Arial Narrow",Impact,sans-serif;text-transform:uppercase}
+.item{background:#202026;margin-bottom:6px}
+.item:hover{background:#2a2a31}
+.item.on{border-color:var(--mkred);background:#2a2a31}
+</style>"""
+
+_MK_FONTS = ('<link rel="stylesheet" href="https://fonts.googleapis.com/css2?'
+             'family=Barlow:wght@400;600&family=Barlow+Condensed:ital,wght@1,800&display=swap">')
+
+
+def restyle_page(path):
+    """Give a built preview page the Mykelovve look. Safe to call twice.
+
+    The backdrop is a CSS light behind a transparent canvas, so the model is
+    drawn exactly as before. If the viewer code ever changes so that the
+    canvas cannot be made transparent, only the colours change.
+    """
+    path = Path(path)
+    source = path.read_text(encoding="utf-8")
+    if 'id="mk-style"' in source:
+        return False
+    cut = source.find("</style>")
+    if cut < 0:
+        return False
+    cut += len("</style>")
+    source = source[:cut] + "\n" + _MK_FONTS + "\n" + _MK_STYLE + source[cut:]
+    source = source.replace("gl.clearColor(bg[0], bg[1], bg[2], 1)", "gl.clearColor(0, 0, 0, 0)", 1)
+    path.write_text(source, encoding="utf-8")
+    return True
+
+
+def fix_solid_see_through(path, partial_share=.05):
+    """Draw 'see-through' cloth with solid or cut-out pictures as cut-outs.
+
+    Some authors flag ordinary cloth as see-through in the material (Moxley's
+    T-shirt and denim vest from the ASYLUM pack). The viewer draws those last
+    without depth, so the back of the jacket showed through the front of a
+    fully solid T-shirt. When the picture is solid, or only fully clear in
+    places (frayed edges; values within 16 of solid or clear count as such,
+    since compression leaves 250-254 in solid areas), the game shows it solid with clear holes: the
+    viewer's cut-out drawing gives that with correct depth. Cloth whose
+    picture really is partly clear (mesh, lace) is left see-through.
+    """
+    path = Path(path)
+    source = path.read_text(encoding="utf-8")
+    found = re.search(r'(<script\s+id="data"\s+type="application/json">)(.*?)(</script>)', source, re.S)
+    if not found:
+        return []
+    payload = json.loads(found.group(2))
+    stats = {}
+    for index, url in enumerate(payload.get("textures", [])):
+        try:
+            stats[index] = _validate_png(url)
+        except (ValueError, zlib.error, struct.error):
+            pass
+    changed = []
+    for part in payload.get("parts", []):
+        for group in part.get("groups", []):
+            info = stats.get(group.get("tex", -1))
+            if group.get("kind") != "see" or not info or "soft_alpha_pixels" not in info:
+                continue
+            total = info["width"] * info["height"]
+            if info["soft_alpha_pixels"] <= partial_share * total:
+                group["kind"] = "cut"
+                changed.append({"mesh": part.get("name"), "material": group.get("mat")})
+    if changed:
+        text = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+        source = source[:found.start(2)] + text + source[found.end(2):]
+        path.write_text(source, encoding="utf-8")
+    return changed

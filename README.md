@@ -30,6 +30,19 @@ Drag to rotate, right-drag to pan, and scroll to zoom. Ring, Entrance, Standing,
 
 - **Keep from base** now checks each piece's name and its material names before saying a piece is missing. It also finds masks named `M_Undermask`, masks saved as head accessories whose material is called mask, and 2K arm accessories (`M_L_A_Acce`, `M_R_A_Acce`) as elbow pads or armbands.
 - When a piece still is not found, the swap log lists the base attire's pieces and their materials, so you can see what it has.
+- **Donor materials kept:** the donor's own clothing materials are shipped as the author made them (shine, roughness, see-through cut-outs, two-sided cloth), with only their texture references pointed at the new folder. Before, they were rewritten from a plain template, which could make shoes look see-through or a shirt the wrong shade in game.
+- **3D preview look:** the preview now matches the Profile Editor style, with a lit backdrop behind the model. Rotating, zooming and every button work as before.
+- **Trunks and tights on matching bodies:** fabric the donor tucked under its own skin stays tucked. A dark waistband hidden under the belly no longer shows as a black band around the waist, and crotch fabric that sat under the donor's skin is no longer pushed out into a bulge.
+- **Shoe soles:** bare feet no longer show through as specks on the bottom of shoes. Skin lying right on a sole, a hair above or below it, is now hidden.
+- **See-through cloth in the 3D preview:** cloth the author flagged as see-through but whose picture is solid (a T-shirt, a frayed denim vest) now draws solid, so the back of a jacket no longer shows through the shirt.
+- **Attire physics comes with the attire:** when both attires have a physics file (.ycl), the swap writes one that keeps the base hair physics byte for byte and adds the donor's clothing physics (jackets, scarves, belts, fringe). When only the donor has one, it is copied as is. A cloth piece whose mesh changed vertex count, or that uses a part of the format not yet mapped, is left static and named in the warnings. Check moving cloth in game.
+- **Bases with mislabelled meshes** (a head stored as `M_Body`, or a second `M_Head`) no longer stop the swap. The real body and head are found by their object names; skin hiding is skipped on a mesh whose stored name would point the game at the wrong one.
+- **Mouthguards** stay where the donor put them instead of being eased out of the mouth.
+- **Tights that hug:** a job can list garments in `hug_parts` (for example `M_Tights`) to pull loose inner fabric to about 4 mm off the skin; folded parts such as waistbands follow. Fabric under boots, socks and knee or shin pads stays where it is, so tights no longer poke through boots.
+- **Old trunks painted on the body:** some bases have their old trunks painted onto the body picture (black under black trunks). When the new attire sits lower, that paint showed as a black band at the waist. The swap now covers the paint that shows with the skin around it, in the output copy of the body picture only. Tattoos are left alone: only solid paint under the old ring gear is touched. The report lists the change; turn it off with `repaint_old_attire_skin: false` in a job.
+- **Bases without legs:** when the base body is only an upper body (the legs came with the old attire), boots and pants keep the donor's shape instead of being dragged up to the nearest skin.
+- **Hair ties** filed with the hair (a hair-named piece with a gear material) go with the base hair instead of stopping the swap.
+- **Tucked edges:** a waistband edge the donor tucked under its skin stays as deep under the base skin.
 
 ## v0.5.9 keep the base wrestler's own gear
 
