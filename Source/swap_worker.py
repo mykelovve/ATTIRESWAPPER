@@ -182,26 +182,30 @@ def _hand_tape_sides(obj):
     return sides & {'L', 'R'}
 
 
+def _hair_named(obj):
+    return bool(re.match(r'^[MS]_Hair(?:$|[_0-9])', clean_mesh(obj.data.name), re.IGNORECASE))
+
+
+def _known_shaders(obj):
+    return [value for value in (_shader(m) for m in obj.data.materials if m is not None) if value is not None]
+
+
 def _classify_mesh(obj):
-    """Hair shader covers scalp/beard; mixed material meshes need manual work."""
+    """Hair by name or by hair shader; other mixed material meshes need manual work."""
     name = clean_mesh(obj.data.name)
     # Facial hair counts as hair: M_Combinations is the usual beard mesh name.
     if re.match(r'^[MS]_(?:Combinations?|Beard|Facial_?Hair|Mo?ustache|Goatee|Sideburns?)(?:$|[_0-9])', name, re.IGNORECASE):
         return 'hair'
-    by_name = bool(re.match(r'^[MS]_Hair(?:$|[_0-9])', name, re.IGNORECASE))
-    shaders = []
-    for material in obj.data.materials:
-        if material is not None:
-            shaders.append(_shader(material))
-    known = [value for value in shaders if value is not None]
+    # The name settles it whatever the shader. Mods often draw hair with the
+    # cloth shader, and the game has more hair shaders than 0x16 (hairMesh, fur).
+    if _hair_named(obj):
+        return 'hair'
+    known = _known_shaders(obj)
     hair = [value == 0x16 for value in known]
-    if any(hair) and (not all(hair) or len(known) != len(shaders)):
+    if any(hair) and (not all(hair) or len(known) != sum(m is not None for m in obj.data.materials)):
         raise ValueError('Mesh %s mixes hair and other/unknown shader materials; split it explicitly first'
                          % obj.data.name)
-    if by_name and known and not all(hair):
-        raise ValueError('Mesh %s has a hair name but a nonhair shader; manual classification required'
-                         % obj.data.name)
-    if by_name or (known and all(hair)):
+    if known and all(hair):
         return 'hair'
     if name.casefold() in {'m_body', 'm_head', 'm_head_caruncle', 'm_eye', 'm_teeth',
                            'm_tongue', 'm_mouthbag', 'm_transb_eyelash'}:
@@ -2059,8 +2063,8 @@ def _restore_base_hair_materials(job, attire, report):
     flow/root (``*_flow``, ``*_rai``) texture references, which makes hair
     invisible or see-through in game. Preserved hair keeps the base character
     and base attire folder names, so the original material's texture hashes
-    still resolve. Each original is used only when its shader matches the
-    generated file and every local texture it references is shipped.
+    still resolve. The original wins even when the exporter fell back to another
+    shader, and every local texture it references is shipped.
     """
     from WWE2K_MDL.Blender.Extras.jmtl_resolver import extract_full_material_metadata
     from merge_helpers import clean_material_name
@@ -2088,7 +2092,7 @@ def _restore_base_hair_materials(job, attire, report):
         generated = generated_path.read_bytes()
         before = extract_full_material_metadata(original)
         after = extract_full_material_metadata(generated)
-        if not before or not after or before.get('shader_byte') != after.get('shader_byte'):
+        if not before or not after:
             continue
         refs = {struct.unpack_from('<Q', original, i)[0] for i in range(len(original) - 7)}
         textures = sorted({local[value].name for value in refs if value in local})
@@ -2100,6 +2104,14 @@ def _restore_base_hair_materials(job, attire, report):
             elif sha256(destination) != sha256(source_textures / name):
                 raise ValueError('Hair texture %s differs from the base attire copy' % name)
         generated_path.write_bytes(original)
+        # Maps expected from file names (<slot>_color, <slot>_nrm) are only a
+        # guess. Where the original leaves a map out or links another shipped
+        # texture, it is right: only a link that resolves nowhere is corrected.
+        for entry in report['textures']['materials']:
+            if clean_material_name(entry['material']).casefold() == key:
+                entry['expected_primary_refs'] = {
+                    field: wanted for field, wanted in entry.get('expected_primary_refs', {}).items()
+                    if before.get(field) not in (None, 0, 0xFFFFFFFFFFFFFFFF) and before[field] not in local}
         restored.append({'material': generated_path.name, 'source': str(originals[key][0]),
                          'generated_bytes': len(generated), 'restored_bytes': len(original),
                          'sha256': hashlib.sha256(original).hexdigest(), 'textures': textures})
@@ -2517,6 +2529,14 @@ def run(config):
         donor_classes = {o: _classify_mesh(o) for o in donor['meshes']}
         hair = [o for o in original_attire['meshes'] if base_classes[o] == 'hair']
         clothing = [o for o in donor['meshes'] if donor_classes[o] == 'clothing']
+        # A hair-named donor piece on a cloth shader is usually hair, but could
+        # be a hair tie or band: it is left out, so say so.
+        cloth_like = sorted({clean_mesh(o.data.name) for o in donor['meshes']
+                             if _hair_named(o) and any(value != 0x16 for value in _known_shaders(o))})
+        if cloth_like:
+            warnings.append('Left out donor piece(s) %s as hair because of the name, although the material is not '
+                            'a hair material. If one belongs to the outfit, rename its mesh in the donor.'
+                            % ', '.join(cloth_like))
         # Owner's per-piece choices: leave a donor piece out, or show an
         # entrance-only / ring-only piece in both modes.
         flag_of = lambda o: int(o.mdl_properties.appearance_flag)

@@ -2,6 +2,13 @@
 
 The owner asked Claude to resume work, fix the clothing auto-fit, fix missing hair, and publish both so the in-app updater delivers them. That is done. This file says what shipped, how it was built and checked, and what is left.
 
+## Unreleased (Claude, 2026-12-30): base hair on a cloth shader
+- **Report:** `173_Jay_White` + EDW `Jay_White` stopped with "Mesh M_Hair has a hair name but a nonhair shader; manual classification required".
+- **Fix** (`_classify_mesh`): a mesh named `M_Hair*` / `S_Hair*` is hair whatever its shader. A donor piece left out this way on a cloth shader is named in the log, in case it is a hair tie or band.
+- **Base hair material stays byte-identical** (`_restore_base_hair_materials`): maps guessed from file names (`hair_color`, `hair_nrm`) no longer override what the original links or leaves out, and the original is restored even when the exporter fell back to another shader. A link that resolves nowhere is still corrected.
+- **Checked** on Blender 5.3.0 (Linux) with the v0.5.9 add-on's own material reader, writer and exporter, 13 shader cases; `blender_hpl_test` 34/34, fit OK, GUI 22 OK. The reported pair itself was not run (no game files here, and import/export needs the Windows DLL).
+- **Still stops, on purpose:** base hair and donor clothing using the same material name ("share engine slot").
+
 ## v0.5.9 released (Claude, 2026-12-19): keep the base wrestler's own gear
 - [v0.5.9](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.9) is the latest release. ZIP SHA-256 `7d67cdc04adf7d47949d4a188e8a46b34774ac9d47d3415a5b76c31c72f4c52a`; source commit `7fb1dce39a4ad60ef6f1011d83f0db8f1d017fd3`.
 - **Swap options row "Keep from base"** (`KEEP_FROM_BASE` in the GUI; saved in preferences; all off by default). Job keys: `keep_base_mask`, `mask_in_ring`, `keep_base_arm_gear`, `keep_base_entrance_top`. `_keep_from_base` in `swap_worker.py` turns them into mesh names and leaves out the donor's matching pieces. Matching is by mesh name.

@@ -6,6 +6,7 @@ Run: blender --background --factory-startup --python-exit-code 1
 import hashlib
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import types
@@ -284,6 +285,61 @@ def run():
     beard = panel('M_Combinations')
     check(worker._classify_mesh(beard) == 'hair',
           'Claude donor-beard exclusion remains intact')
+
+    def shaded(name, *shaders):
+        mats = []
+        for value in shaders:
+            mats.append(bpy.data.materials.new('Shader'))
+            if value is not None:
+                mats[-1]['vc_2k26_shader_byte'] = value
+        return mesh(name, [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)], mats)
+
+    check(all(worker._classify_mesh(shaded('M_Hair', *shaders)) == 'hair'
+              for shaders in ((0x16,), (0x15,), (0x1C,), (0x16, 0x15), (0x15, None), (None,))),
+          'M_Hair is hair whatever its shader (Jay White: hair on the cloth shader stopped the swap)')
+    check(worker._classify_mesh(shaded('M_Scalp', 0x16)) == 'hair'
+          and worker._classify_mesh(shaded('M_Hairband', 0x15)) == 'clothing'
+          and worker._classify_mesh(shaded('M_Tights', 0x15)) == 'clothing',
+          'other meshes are still sorted by their shader')
+    try:
+        worker._classify_mesh(shaded('M_Tights', 0x16, 0x15))
+        mixed = False
+    except ValueError:
+        mixed = True
+    check(mixed, 'a clothing-named mesh mixing hair and cloth materials still asks for manual work')
+
+    # Kept hair on the cloth shader: file-name guesses never override its material.
+    with tempfile.TemporaryDirectory() as folder:
+        base, attire = Path(folder) / 'Base' / 'Attire', Path(folder) / 'out'
+        for path in (base / 'Materials', base / 'Textures', attire / 'Materials', attire / 'Textures'):
+            path.mkdir(parents=True)
+        for name in ('hair_color', 'hair_nrm', 'long_color'):
+            (base / 'Textures' / (name + '.dds')).write_bytes(name.encode())
+        link = lambda stem: worker._fnv('Characters/Base/Attire/Textures/%s.tex' % stem)
+        absent = 0xFFFFFFFFFFFFFFFF
+        read = lambda data: {'shader_byte': data[0], 'color_map_hash': struct.unpack_from('<Q', data, 1)[0],
+                             'normal_map_hash': struct.unpack_from('<Q', data, 9)[0]}
+        package = types.ModuleType('WWE2K_MDL.Blender.Extras.jmtl_resolver')
+        package.extract_full_material_metadata = read
+        stubs = {name: types.ModuleType(name) for name in ('WWE2K_MDL', 'WWE2K_MDL.Blender', 'WWE2K_MDL.Blender.Extras')}
+        job = {'base_attire': base / 'Attire.mcd', 'base_character': base.parent}
+        with patch.dict(sys.modules, dict(stubs, **{package.__name__: package})):
+            for label, color, shipped_shader, same in (
+                    ('its own texture and no normal map', link('long_color'), 0x15, True),
+                    ('its own shader when the exporter fell back to another', link('hair_color'), 0x16, True),
+                    ('a corrected link when the original resolves nowhere', 12345, 0x15, False)):
+                original = struct.pack('<BQQ', 0x15, color, absent)
+                (base / 'Materials' / 'hair.jmtl').write_bytes(original)
+                (attire / 'Materials' / 'hair.jmtl').write_bytes(
+                    struct.pack('<BQQ', shipped_shader, link('hair_color'), link('hair_nrm')))
+                report = {'textures': {'output_texture_hashes': {}, 'materials': [
+                    {'material': 'hair', 'role': 'base_hair', 'remapped_local_refs': [], 'expected_primary_refs': {
+                        'color_map_hash': link('hair_color'), 'normal_map_hash': link('hair_nrm')}}]}}
+                restored = worker._restore_base_hair_materials(job, attire, report)
+                worker._validate_exported_material_refs(attire, report)
+                out = (attire / 'Materials' / 'hair.jmtl').read_bytes()
+                wanted = original if same else struct.pack('<BQQ', 0x15, link('hair_color'), absent)
+                check(len(restored) == 1 and out == wanted, 'kept cloth-shader hair ships ' + label)
 
     reset()
     hair, stray, driven_cage, wrist = (panel('S_Hair'), panel('S_Jacket'),
