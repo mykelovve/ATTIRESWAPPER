@@ -43,6 +43,7 @@ Drag to rotate, right-drag to pan, and scroll to zoom. Ring, Entrance, Standing,
 - **Bases without legs:** when the base body is only an upper body (the legs came with the old attire), boots and pants keep the donor's shape instead of being dragged up to the nearest skin.
 - **Hair ties** filed with the hair (a hair-named piece with a gear material) go with the base hair instead of stopping the swap.
 - **Tucked edges:** a waistband edge the donor tucked under its skin stays as deep under the base skin.
+- **No dents in trunks and pants:** on a base whose seat or legs are shaped differently, fitting could pull a strip of fabric past the fabric beside it (a dent in the back of the trunks). The fit's moves are now blended across the garment, so the fabric follows smoothly; the donor's own shape and details are kept and nothing comes closer to the skin.
 
 ## v0.5.9 keep the base wrestler's own gear
 

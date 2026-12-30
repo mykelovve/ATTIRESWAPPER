@@ -1749,6 +1749,87 @@ def _smooth_refit(body_parts, obj, before, clearance, *, pin=1.0, passes=4, iter
             'max_gap_cm': round(max(final), 2) if final else None}
 
 
+_LOWER_WORDS = ('bottom', 'underwear', 'trunk', 'tight', 'pant', 'short', 'brief', 'jean', 'legging')
+
+
+def _smooth_lower_moves(body_parts, clothing, before, *, radius=2.5, passes=10, clear=.3):
+    """Blend fit moves across trunks, pants and tights so no strip pinches.
+
+    Fitting moves each point on its own to suit the base skin. Where the
+    base body is shaped differently (a seat that hangs lower), a strip of
+    points is pushed well past the fabric beside it and the fabric shows a
+    crease the donor never had. The moves (not the shape, so every donor
+    detail is kept) are averaged over the fabric within ``radius`` cm, a
+    few times, so the fabric around such a strip follows it smoothly. A
+    point that would come closer than ``clear`` cm to the skin (and closer
+    than the fit left it) keeps its fitted move and holds the others.
+    """
+    from mathutils import Vector
+    from mathutils.kdtree import KDTree
+    results = []
+    for obj in clothing:
+        name = clean_mesh(obj.data.name)
+        if (name.startswith('S_') or obj.name not in before or _obj_is_mask(obj)
+                or not any(w in name.casefold() for w in _LOWER_WORDS)):
+            continue
+        world = obj.matrix_world
+        start = before[obj.name]
+        if len(start) != len(obj.data.vertices) or not start:
+            continue
+        fitted = [world @ v.co for v in obj.data.vertices]
+        moved = [f - a for f, a in zip(fitted, start)]
+        if max(m.length for m in moved) < .05:
+            continue
+        gaps_fit = _skin_gaps(body_parts, obj)
+        tree = _SKIN_TREE['tree']
+
+        def allowed(i, move):
+            row = gaps_fit[i]
+            if row is None:
+                return True
+            target = start[i] + move
+            location, normal, _, _ = tree.find_nearest(target)
+            if location is None:
+                return True
+            return (target - location).dot(normal.normalized()) >= min(row[0], clear)
+
+        kd = KDTree(len(start))
+        for i, point in enumerate(start):
+            kd.insert(point, i)
+        kd.balance()
+        groups = [[j for _, j, _ in kd.find_range(point, radius)] or [i] for i, point in enumerate(start)]
+        held = set()
+        for _ in range(passes):
+            means = [sum((moved[j] for j in g), Vector()) / len(g) for g in groups]
+            nxt = list(moved)
+            for i in range(len(start)):
+                if i in held or (means[i] - moved[i]).length < .01:
+                    continue
+                if allowed(i, means[i]):
+                    nxt[i] = means[i]
+                else:
+                    held.add(i)
+                    nxt[i] = fitted[i] - start[i]
+            moved = nxt
+        inverse = world.inverted().to_3x3()
+        keys = obj.data.shape_keys.key_blocks[1:] if obj.data.shape_keys else ()
+        changed, largest = 0, 0.0
+        for i, vertex in enumerate(obj.data.vertices):
+            delta = start[i] + moved[i] - fitted[i]
+            if delta.length < .02:
+                continue
+            local = inverse @ delta
+            vertex.co = vertex.co + local
+            for key in keys:
+                key.data[i].co = key.data[i].co + local
+            changed += 1
+            largest = max(largest, delta.length)
+        obj.data.update()
+        results.append({'mesh': name, 'blended_vertices': changed, 'largest_change_cm': round(largest, 2),
+                        'held_by_skin': len(held)})
+    return results
+
+
 def _layer_snapshot(clothing):
     """World positions of every garment before fitting (donor layering)."""
     return {obj.name: [obj.matrix_world @ v.co for v in obj.data.vertices]
@@ -3236,6 +3317,7 @@ def run(config):
                 t in clean_mesh(c.data.name).casefold() for t in ('shoe', 'boot', 'sock', 'knee', 'shin'))]))
                                 for o in bundle['clothing'] if clean_mesh(o.data.name).casefold() in hug]
         if job['fit_clothing']:
+            report['lower_smoothed'] = _smooth_lower_moves([bodies[0], heads[0]], bundle['clothing'], layers_before)
             report['layering'] = _keep_layers(bundle['clothing'], layers_before)
             report['over_base_tape'] = _cover_kept_pieces(
                 bundle['clothing'], [o for o in bundle['hair'][len(hair):]
