@@ -142,8 +142,10 @@ def _old_attire_paint_plan(body, old_clothing, new_clothing, *, reach=3.0, touch
             return False
         if t.ray_cast(point + normal * .05, normal, reach)[0] is not None:
             return True
+        # Fabric right beside the skin counts only if it lies over it: skin
+        # just past a waistband's edge is close to the fabric but shows.
         hit = t.find_nearest(point, touch)
-        return hit[0] is not None
+        return hit[0] is not None and (hit[0] - point).dot(normal) > -.05
 
     under_old, showing = [], []
     for v in body.data.vertices:
