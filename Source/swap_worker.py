@@ -2529,14 +2529,16 @@ def run(config):
         donor_classes = {o: _classify_mesh(o) for o in donor['meshes']}
         hair = [o for o in original_attire['meshes'] if base_classes[o] == 'hair']
         clothing = [o for o in donor['meshes'] if donor_classes[o] == 'clothing']
-        # A hair-named donor piece on a cloth shader is usually hair, but could
-        # be a hair tie or band: it is left out, so say so.
-        cloth_like = sorted({clean_mesh(o.data.name) for o in donor['meshes']
+        # Hair-named donor pieces on a cloth material are usually hair ties (Jay
+        # White has two M_Hair meshes: hair and tie). They go with the donor's
+        # hair, but could be part of the outfit: name them in the log.
+        cloth_like = sorted({'%s (%s)' % (clean_mesh(o.data.name), ', '.join(
+                                 m.name.split(':')[0].split('.')[0] for m in o.data.materials if m))
+                             for o in donor['meshes']
                              if _hair_named(o) and any(value != 0x16 for value in _known_shaders(o))})
         if cloth_like:
-            warnings.append('Left out donor piece(s) %s as hair because of the name, although the material is not '
-                            'a hair material. If one belongs to the outfit, rename its mesh in the donor.'
-                            % ', '.join(cloth_like))
+            warnings.append("Left out with the donor's hair: %s. It uses a cloth material, so it is probably a hair "
+                            'tie. If it belongs to the outfit, rename that mesh in the donor.' % ', '.join(cloth_like))
         # Owner's per-piece choices: leave a donor piece out, or show an
         # entrance-only / ring-only piece in both modes.
         flag_of = lambda o: int(o.mdl_properties.appearance_flag)

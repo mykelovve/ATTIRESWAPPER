@@ -2,11 +2,13 @@
 
 The owner asked Claude to resume work, fix the clothing auto-fit, fix missing hair, and publish both so the in-app updater delivers them. That is done. This file says what shipped, how it was built and checked, and what is left.
 
-## Unreleased (Claude, 2026-12-30): base hair on a cloth shader
-- **Report:** `173_Jay_White` + EDW `Jay_White` stopped with "Mesh M_Hair has a hair name but a nonhair shader; manual classification required".
-- **Fix** (`_classify_mesh`): a mesh named `M_Hair*` / `S_Hair*` is hair whatever its shader. A donor piece left out this way on a cloth shader is named in the log, in case it is a hair tie or band.
+## Unreleased (Claude, 2026-12-30): hair ties and other hair on a cloth shader
+- **Report:** Jay White stopped with "Mesh M_Hair has a hair name but a nonhair shader; manual classification required".
+- **Cause:** the model has two meshes named `M_Hair`: the hair (`hair_ALPHA`, shader 0x16) and a 455-point hair tie (`h_acce`, cloth shader 0x15). The EDW donor has the same pair, so the donor would have stopped next.
+- **Fix** (`_classify_mesh`): a mesh named `M_Hair*` / `S_Hair*` is hair whatever its shader. The base's hair tie is kept, the donor's is left out and named in the log.
 - **Base hair material stays byte-identical** (`_restore_base_hair_materials`): maps guessed from file names (`hair_color`, `hair_nrm`) no longer override what the original links or leaves out, and the original is restored even when the exporter fell back to another shader. A link that resolves nowhere is still corrected.
-- **Checked** on Blender 5.3.0 (Linux) with the v0.5.9 add-on's own material reader, writer and exporter, 13 shader cases; `blender_hpl_test` 34/34, fit OK, GUI 22 OK. The reported pair itself was not run (no game files here, and import/export needs the Windows DLL).
+- **Checked:** full swap with the real EDW donor on Windows Blender 5.3.0 under Wine. v0.5.9 stops with the reported message; the fix completes, hair geometry change 0.0, hair, hair tie and BaseModel files unchanged. The base was a renamed copy of the donor pack, not the reporter's own `173_Jay_White`. Also 13 shader cases through the add-on's material code, `blender_hpl_test` 34/34, fit OK, GUI 22 OK. Not tested in game.
+- **Wine harness notes:** start Wine with a clean environment (`env -i`), redirect output inside `cmd /c`, use numpy 2.1.3 (newer ones need `crealf`), and delete `_winapi.CopyFile2` so `shutil` falls back.
 - **Still stops, on purpose:** base hair and donor clothing using the same material name ("share engine slot").
 
 ## v0.5.9 released (Claude, 2026-12-19): keep the base wrestler's own gear
