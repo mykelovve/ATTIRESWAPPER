@@ -2,8 +2,16 @@
 
 The owner asked Claude to resume work, fix the clothing auto-fit, fix missing hair, and publish both so the in-app updater delivers them. That is done. This file says what shipped, how it was built and checked, and what is left.
 
+## v0.5.10 released (Claude, 2027-01-01): Update app fixed, attire physics carried over
+- [v0.5.10](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.10) is the latest release. ZIP SHA-256 `8ba796c61fe30f29478a7dd19d1855831394e0b545ed7b86be6bb893b9cb4275`; source commit `0d4033c0043eb43feb70f425d5a688a13d9141da`.
+- **Update app fix (`app_updater._tls_context`).** GitHub's chain now ends at ISRG Root X2 cross-signed by X1. Windows stores holding an expired self-signed X2 (notAfter 2025-09-15) made OpenSSL fail with "certificate has expired", shown as "Could not connect to GitHub". The updater now loads the default roots minus expired ones. Verified: old code fails and new code finds the release on Python 3.14; expired/wrong-host/self-signed test sites are still refused.
+- **v0.5.9 and older cannot self-update past this bug**: users must download the v0.5.10 ZIP by hand once.
+- Also in v0.5.10: .ycl physics merge (base hair kept, donor cloth added), old-trunk paint repaint on the body copy, legless bases, blended trunk/pants fit, Keep-from-base name checks.
+- Built from the v0.5.9 EXE (previous tag `v0.5.9`) with `tools/repackage_exe.py`; 1194 entries verified; self-test 0.5.10; workflow tests 25 OK (1 skipped); `extract_executable` accepts the ZIP. Not tested in game.
+- **Still open:** Darius '25 braids float above the '24 scalp; Dante/Darius eye mip fix needs an in-game check; waist-belt clipping needs the wrestler's name.
+
 ## v0.5.9 released (Claude, 2026-12-19): keep the base wrestler's own gear
-- [v0.5.9](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.9) is the latest release. ZIP SHA-256 `7d67cdc04adf7d47949d4a188e8a46b34774ac9d47d3415a5b76c31c72f4c52a`; source commit `7fb1dce39a4ad60ef6f1011d83f0db8f1d017fd3`.
+- [v0.5.9](https://github.com/mykelovve/ATTIRESWAPPER/releases/tag/v0.5.9) was the previous release. ZIP SHA-256 `7d67cdc04adf7d47949d4a188e8a46b34774ac9d47d3415a5b76c31c72f4c52a`; source commit `7fb1dce39a4ad60ef6f1011d83f0db8f1d017fd3`.
 - **Swap options row "Keep from base"** (`KEEP_FROM_BASE` in the GUI; saved in preferences; all off by default). Job keys: `keep_base_mask`, `mask_in_ring`, `keep_base_arm_gear`, `keep_base_entrance_top`. `_keep_from_base` in `swap_worker.py` turns them into mesh names and leaves out the donor's matching pieces. Matching is by mesh name.
 - **Kept entrance hoodie over a donor singlet** (`_wear_under_base_top`): tops that come through become ring only, and a copy of the part below hem + 16 cm stays on in the entrance.
 - **Kept mask** (`_keep_mask_head_hide`): reuses the base attire's own head HPL within 3 cm of the mask. Never transfer head masks between different head topologies; that opened holes.
