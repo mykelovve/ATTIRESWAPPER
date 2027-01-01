@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import ssl
 import stat
 import struct
 import subprocess
@@ -68,12 +69,41 @@ class _PinnedRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request, fp, code, msg, headers, newurl)
 
 
+def _tls_context():
+    """Default verification, minus root certificates that have already expired.
+
+    Some Windows certificate stores still hold an expired self-signed ISRG Root X2.
+    GitHub's chain also carries a valid X2 cross-signed by ISRG Root X1, but OpenSSL
+    stops at the expired trusted copy and reports "certificate has expired".
+    Leaving expired roots out lets it finish the chain at the valid X1 root.
+    Hostname checks and certificate verification stay fully on.
+    """
+    probe = ssl.create_default_context()
+    readable = probe.get_ca_certs()
+    binary = probe.get_ca_certs(binary_form=True)
+    now = time.time()
+    keep = []
+    for info, der in zip(readable, binary):
+        try:
+            if ssl.cert_time_to_seconds(info["notAfter"]) <= now:
+                continue
+        except (KeyError, ValueError):
+            pass
+        keep.append(der)
+    if not keep or len(readable) != len(binary):
+        return probe
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=b"".join(keep))
+    return context
+
+
 def open_url(url):
     _https(url)
     request = urllib.request.Request(url, headers={"User-Agent": "Mykelovve-Attire-Swapper-Updater",
                                                   "Accept": "application/vnd.github+json"})
     try:
-        return urllib.request.build_opener(_PinnedRedirect()).open(request, timeout=30)
+        opener = urllib.request.build_opener(_PinnedRedirect(), urllib.request.HTTPSHandler(context=_tls_context()))
+        return opener.open(request, timeout=30)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             raise UpdateError("No app release is available yet. Try Update app again later.") from error
